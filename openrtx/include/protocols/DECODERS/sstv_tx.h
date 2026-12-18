@@ -64,8 +64,8 @@ typedef struct
     int16_t     amp;
     uint32_t    rate;
     uint32_t    inc1500, incPix;        /* black, and Q4 step per level      */
-    uint32_t    pixQ;                   /* one point, Q24 samples            */
-    uint32_t    scanQ;                  /* one point of the scan in progress */
+    uint64_t    pixQ;                   /* one point, Q24 samples (64 bits:  */
+    uint64_t    scanQ;                  /* the 2 MHz of the RM-08 Tone1)     */
     sstv_row_fn row;
     sstv_pf_fn  pf;             /* decode-ahead hook, may be NULL            */
     uint8_t    *work;
@@ -82,6 +82,19 @@ void sstvtx_begin(sstv_tx_t *t, uint8_t mode, uint32_t rate, int16_t amp,
  * transmission is over, the rest of the block is silence). */
 int sstvtx_fill(sstv_tx_t *t, int16_t *buf, int n);
 
+/* The same transmission as tones, for a transmitter that makes them itself
+ * (RM-08: Tone1 of the BK4829): the next tone, its frequency in 1/16 Hz (0:
+ * no tone, the carrier alone) and its length in samples of the rate given
+ * to sstvtx_begin, rounded on the timeline of the whole transmission (the
+ * lengths add up to the exact time). Tones shorter than one sample are
+ * skipped. False: the transmission is over. Not to be mixed with
+ * sstvtx_fill() on the same transmission. */
+bool sstvtx_nextTone(sstv_tx_t *t, uint32_t *hzQ4, uint32_t *len);
+/* Tone1 word of a BK48xx for a frequency in 1/16 Hz: f x 10.32444 */
+static inline uint16_t sstvtx_bkWord(uint32_t hzQ4)
+{
+    return (uint16_t) ((((uint64_t) hzQ4) * 1032444u + 800000u) / 1600000u);
+}
 /* Called in the idle moments of the transmission (both audio blocks full):
  * decodes ahead, through `pf`, the picture row the NEXT line will ask for --
  * the JPEG strip cost lands in the slack time instead of making the next

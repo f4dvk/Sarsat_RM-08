@@ -43,6 +43,93 @@ static void IRQstopSampling()
 /* RM-08 bring-up: smallest and largest sample since the last reading */
 extern "C" { volatile uint16_t rm08_adcMin = 0xFFFF, rm08_adcMax = 0; }
 
+
+/*
+ * Received audio towards the Bluetooth link (2026-12-18): the samples of the
+ * running capture brought down to 8 kHz (mean of the ones in between), IMA
+ * ADPCM 4 bit, in blocks of 320 samples (40 ms): predictor (2, LE), index (1)
+ * then 160 bytes, low nibble first. Two blocks, the interrupt fills one while
+ * the link thread sends the other.
+ */
+#define TAP_BYTES 160
+struct tapBlk { uint8_t d[3 + TAP_BYTES]; };
+static struct tapBlk     tapB[2];
+static volatile bool     tapOn    = false;
+static volatile int8_t   tapReady = -1;
+static uint8_t           tapCur = 0, tapIdx = 0;
+static uint16_t          tapPos = 0;         // nibbles in the current block
+static int16_t           tapPred = 0;
+static uint32_t          tapAcc = 0, tapN = 0, tapRate = 8000;
+static int32_t           tapSum = 0, tapDc = 2048 << 8;
+
+static const int16_t imaStep[89] = {
+    7,8,9,10,11,12,13,14,16,17,19,21,23,25,28,31,34,37,41,45,50,55,60,66,73,
+    80,88,97,107,118,130,143,157,173,190,209,230,253,279,307,337,371,408,449,
+    494,544,598,658,724,796,876,963,1060,1166,1282,1411,1552,1707,1878,2066,
+    2272,2499,2749,3024,3327,3660,4026,4428,4871,5358,5894,6484,7132,7845,
+    8630,9493,10442,11487,12635,13899,15289,16818,18500,20350,22385,24623,
+    27086,29794,32767 };
+static const int8_t imaIdx[8] = { -1,-1,-1,-1,2,4,6,8 };
+
+static inline void tapSample(uint16_t raw)
+{
+    tapDc  += ((int32_t) raw << 8) - tapDc >> 10;
+    tapSum += (int32_t) raw - (tapDc >> 8);
+    tapN++;
+    tapAcc += 8000;
+    if(tapAcc < tapRate) return;
+    tapAcc -= tapRate;
+
+    int32_t s = (tapSum * 16) / (int32_t) tapN;
+    tapSum = 0; tapN = 0;
+    if(s > 32767) s = 32767; else if(s < -32768) s = -32768;
+
+    uint8_t *d = tapB[tapCur].d;
+    if(tapPos == 0)
+    {
+        d[0] = (uint8_t) tapPred; d[1] = (uint8_t) ((uint16_t) tapPred >> 8);
+        d[2] = tapIdx;
+    }
+
+    int32_t step = imaStep[tapIdx], diff = s - tapPred, vp = step >> 3;
+    uint8_t c = 0;
+    if(diff < 0) { c = 8; diff = -diff; }
+    if(diff >= step) { c |= 4; diff -= step; vp += step; }
+    step >>= 1;
+    if(diff >= step) { c |= 2; diff -= step; vp += step; }
+    step >>= 1;
+    if(diff >= step) { c |= 1; vp += step; }
+    int32_t np = tapPred + ((c & 8) ? -vp : vp);
+    if(np > 32767) np = 32767; else if(np < -32768) np = -32768;
+    tapPred = (int16_t) np;
+    int8_t ni = (int8_t) (tapIdx + imaIdx[c & 7]);
+    tapIdx = (uint8_t) ((ni < 0) ? 0 : ((ni > 88) ? 88 : ni));
+
+    if(tapPos & 1) d[3 + (tapPos >> 1)] |= (uint8_t) (c << 4);
+    else           d[3 + (tapPos >> 1)]  = c;
+    if(++tapPos >= 2 * TAP_BYTES)
+    {
+        tapReady = (int8_t) tapCur;
+        tapCur  ^= 1;
+        tapPos   = 0;
+    }
+}
+
+extern "C" __attribute__((section(".restext.tx"), noinline)) void rm08_audTap(bool on)
+{
+    if(on && !tapOn) { tapPos = 0; tapReady = -1; tapAcc = 0; tapSum = 0; tapN = 0; }
+    tapOn = on;
+}
+
+/* a finished block if any (163 bytes), NULL otherwise */
+extern "C" __attribute__((section(".restext.tx"), noinline)) const uint8_t *rm08_audTapTake(void)
+{
+    int8_t r = tapReady;
+    if(r < 0) return NULL;
+    tapReady = -1;
+    return tapB[r].d;
+}
+
 void __attribute__((used)) rd55AdcTick()
 {
     TIM2->SR = 0;
@@ -51,6 +138,7 @@ void __attribute__((used)) rd55AdcTick()
     if(sample < rm08_adcMin) rm08_adcMin = sample;
     if(sample > rm08_adcMax) rm08_adcMax = sample;
     ADC2->CR2 = ADC_CR2_ADON | ADC_CR2_SWTRIG | ADC_CR2_SWSTART;  // next one
+    if(tapOn) tapSample(sample);
 
     bool syncPoint = false;
     buf[pos++] = (stream_sample_t) sample;
@@ -134,6 +222,7 @@ static int rd55adc_start(const uint8_t instance, const void *config,
         idleHalf = 1;
         stopReq  = false;
         waiting  = 0;
+        tapRate  = (c->sampleRate < 8000) ? 8000 : c->sampleRate;
         c->running = 1;
         c->priv    = NULL;
     }

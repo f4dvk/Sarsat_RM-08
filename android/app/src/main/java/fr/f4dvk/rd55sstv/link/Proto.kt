@@ -49,6 +49,8 @@ object Proto {
     const val CHDEL = 0x23     // supprimer un canal
     const val TIMESET = 0x24   // RM-08 : l'heure du téléphone (UTC), pour les satellites
     const val HFREAD = 0x25    // RM-08 : récepteur HF, messages FT8 et texte CW / RTTY
+    const val PTT = 0x27       // RM-08 : alternat de l'appli (1 = émission, répété ; 0 = relâché)
+    const val AUDIO = 0x29     // RM-08, poste -> appli : son reçu (prédicteur 2, index 1, 160 octets ADPCM IMA 8 kHz)
     const val POSSET = 0x26    // la position du téléphone, pour les postes sans GPS (16 octets)
 
     /**
@@ -193,7 +195,7 @@ class ReplyParser {
             // un octet de type hors protocole = pas un début de trame : on se
             // resynchronise tout de suite au lieu d'attendre une longueur fantôme
             val t = buf[i + 1].toInt() and 0x7F
-            if (t !in Proto.HELLO..Proto.ABORT && t !in Proto.MSGSTATE..Proto.POSSET) { i++; continue }
+            if (t !in Proto.HELLO..Proto.ABORT && t !in Proto.MSGSTATE..Proto.AUDIO) { i++; continue }
             val n = buf[i + 3].toInt() and 0xFF
             if (n > 168) { i++; continue }              // IMGREAD 161, DECRX ≤ 160
             if (buf.size - i < n + 6) break

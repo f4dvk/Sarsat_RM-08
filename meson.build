@@ -879,6 +879,9 @@ rm08_src = ['platform/targets/RM-08/platform.c',
              'lib/ft8_lib/ft8/text.c']
 rm08_inc = ['platform/targets/RM-08', 'lib/ft8_lib']
 rm08_def = {'PLATFORM_RD55': '', 'PLATFORM_RM08': '', 'timegm': 'mktime'}
+if get_option('rm08_factory_return')
+  rm08_def += {'RM08_FACTORY_RETURN': ''}
+endif
 
 rm08_src += openrtx_src_nodmr + at32f403a_src + ui_src_default
 rm08_inc += openrtx_inc + at32f403a_inc

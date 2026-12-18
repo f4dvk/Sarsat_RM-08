@@ -78,6 +78,11 @@ static volatile uint8_t    micAge     = 0;   /* scans since their last frame */
 static volatile int8_t     micKnob    = 0;   /* notches of its knob          */
 
 static volatile uint8_t    micAckDue  = 0;   /* a frame waits for its answer */
+/* a key pressed on the microphone, kept until the scan has seen it: a short
+ * tap could come with its "released" frame before the next scan (10 ms) and
+ * be lost (user, 2026-12-18: "les touches du micro ont parfois quelques
+ * loupees") */
+static volatile keyboard_t micTap     = 0;
 
 /*
  * Answer to a frame of the microphone, as the stock firmware gives it
@@ -88,7 +93,17 @@ static volatile uint8_t    micAckDue  = 0;   /* a frame waits for its answer */
  */
 static void micAck(void)
 {
-    static const uint8_t ans[3] = { 0xA5, 0x00, 0xA5 };
+    /* the state lights the LED of the microphone: 0 idle, 3 receiving
+     * (green), 2 transmitting (red), as the stock firmware sets its byte
+     * 0x2000AFF0 (0x0801D91C, 0x0801D952, 0x0802021E). Here it follows the
+     * two LEDs of the radio (user, 2026-12-18: no green LED on the
+     * microphone while receiving). */
+    /* build 76 sent 1 while receiving: no LED, the whistle of the sleeping
+     * microphone went lower. The stock firmware writes 3 in its receive
+     * function (0x0801E5B4 -> 0x0801E82A), 2 when it transmits, 1 in one
+     * branch of the transmit function (0x0801D952). */
+    uint8_t st = gpio_readPin(LED_RED) ? 2u : (gpio_readPin(LED_GREEN) ? 3u : 0u);
+    const uint8_t ans[3] = { 0xA5, st, (uint8_t) (0xA5u + st) };
 
     UART4->CR1 = (UART4->CR1 & ~(1u << 2)) | (1u << 3);
     gpio_setMode(CPS_TX, ALTERNATE);
@@ -104,21 +119,36 @@ static void micAck(void)
     UART4->CR1 = (UART4->CR1 & ~(1u << 3)) | (1u << 2);
 }
 
-/* One byte from UART4, interrupt context (USART1.cpp) */
+/*
+ * One byte from UART4, interrupt context (USART1.cpp). The last bytes are
+ * kept as a sliding window and a frame is taken wherever it starts: a byte
+ * lost or damaged costs its own frame only. Before, the parser restarted at
+ * the next 0xA5 after a bad frame -- the start of the following frame, then
+ * thrown away as well, the key it carried missed (user, 2026-12-18).
+ */
 void rm08_micRx(unsigned char c)
 {
     static uint8_t f[4];
     static uint8_t n = 0;
 
-    if((n == 0) && (c != 0xA5)) { rm08_dbgMicBad++; return; }
     f[n++] = c;
-    if(n < 4) return;
-    n = 0;
-    if((uint8_t) (f[0] + f[1] + f[2]) != f[3])
+    for(;;)
     {
+        /* a frame begins with 0xA5: drop what comes before */
+        while((n > 0) && (f[0] != 0xA5))
+        {
+            for(uint8_t i = 1; i < n; i++) f[i - 1] = f[i];
+            n--;
+            rm08_dbgMicBad++;
+        }
+        if(n < 4) return;
+        if((uint8_t) (f[0] + f[1] + f[2]) == f[3]) break;
+        /* no frame from this 0xA5: look for the next one in the window */
+        for(uint8_t i = 1; i < n; i++) f[i - 1] = f[i];
+        n--;
         rm08_dbgMicBad++;
-        return;
     }
+    n = 0;
 
     for(uint8_t i = 0; i < 4; i++) rm08_dbgMic[i] = f[i];
     micAckDue = 1;
@@ -136,6 +166,10 @@ void rm08_micRx(unsigned char c)
 
     uint8_t ev = f[1], key = f[2];
     if(key > 25) return;
+    /* the events of the microphone only: a window of damaged bytes that
+     * happens to add up does not make a key */
+    if((ev != 0x10) && (ev != 0x20) && (ev != 0x30) && (ev != 0x40) && (ev != 0x80))
+        return;
     if(key == 22) { if(micKnob < 8)  micKnob++; return; }
     if(key == 23) { if(micKnob > -8) micKnob--; return; }
     if(ev == 0x80)
@@ -144,6 +178,7 @@ void rm08_micRx(unsigned char c)
     {
         micKeys = micMap[key];
         micAge  = 0;
+        if((ev == 0x10) || (ev == 0x30)) micTap = micMap[key];
     }
 }
 
@@ -197,7 +232,8 @@ static keyboard_t scanKeys(void)
         if(micAge < 150) micAge++;
         else             micKeys = 0;
     }
-    keys |= micKeys;
+    keys |= micKeys | micTap;
+    micTap = 0;
     __enable_irq();
 
     return keys;

@@ -431,6 +431,12 @@ void state_task()
     uint16_t vbat = platform_getVbat() + state.settings.bat_cal * 10;   // v6 BatCal
 #if defined(PLATFORM_GD77) || defined(PLATFORM_DM1801)
     state.v_bat = vbat;
+#elif defined(PLATFORM_RM08)
+    /* a mobile on a supply: 1/8 a tick (about 0.8 s), the voltage set on the
+     * supply readable at once -- 2 % (5 s) looked stuck (user, 2026-12-18:
+     * "est-il rafraichi ?") */
+    state.v_bat = (uint16_t) ((int32_t) state.v_bat +
+                              ((int32_t) vbat - (int32_t) state.v_bat) / 8);
 #else
     state.v_bat -= (state.v_bat * 2) / 100;
     state.v_bat += (vbat * 2) / 100;

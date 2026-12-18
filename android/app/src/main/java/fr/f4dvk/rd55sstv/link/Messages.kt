@@ -72,7 +72,7 @@ data class RadioStatus(
     val sstvState: Int = 0,       // enum sstvSendState
     val sstvPct: Int = 0,
     val rxMode: Int = 0xFF,       // canal FM : b0-1 FM/DISC/AM, b4 narrow ; FF sinon
-    val model: Int = 1,           // 1 = RD-55 Pro, 2 = RM-08, 3 = UV-5R Mini
+    val model: Int = 1,           // 1 = RD-55 Pro, 2 = poste à trois VFO, 3 = UV-5R Mini, 4 = RM-08 (deux VFO)
     val ssb: Int = -1,            // RM-08, patch SSB : 0 absent, 1 en mémoire, 2 dans le firmware ; -1 firmware ancien
     val sats: Int = -1,           // RM-08, satellites dans le poste ; -1 firmware sans satellites
     val satMade: Long = 0,        // date de cette table (s UTC), celle que l'appli lui a donnée
@@ -82,11 +82,17 @@ data class RadioStatus(
     val hfOpen: Boolean get() = hf >= 0 && (hf and 0x80) != 0
 
     /** Nom du poste connecté, pour le titre de l'appli. */
-    val modelName: String get() = when (model) { 2 -> "RM-08"; 3 -> "UV-5R Mini"; else -> "RD-55" }
+    val modelName: String get() = when (model) { 4 -> "RM-08"; 2 -> "MultiRX"; 3 -> "UV-5R Mini"; else -> "RD-55" }
+
+    /** Nombre de VFO à l'écran du poste : deux sur le RM-08. */
+    val vfoCount: Int get() = if (model == 4) 2 else 3
+
+    /** Le RM-08 ne mesure pas sa tension d'alimentation au-delà de 12 V : non affichée. */
+    val hasVbat: Boolean get() = model != 4
 
     /** Un RM-08 a répondu sur cette liaison : ses onglets propres (Canaux,
      *  Satellites, HF) s'affichent. Remis à zéro quand on coupe la liaison. */
-    val isRm08: Boolean get() = at != 0L && model == 2
+    val isRm08: Boolean get() = at != 0L && (model == 2 || model == 4)
 
     val modulation: Int get() = rxMode and 0x03      // 0 FM, 1 DISC, 2 AM
     val narrow: Boolean get() = (rxMode and 0x10) != 0
@@ -672,6 +678,14 @@ class MessagesSession(private val context: Context, private val scope: Coroutine
         if (fresh.isNotEmpty()) log("← FT8 ${fresh.size} message(s)")
     }
 
+    /** Alternat de l'appli (RM-08) : à répéter deux fois par seconde tant
+     *  qu'il est tenu, le poste retombe seul 1,5 s après la dernière trame. */
+    /** Un bloc de voix du téléphone, pendant l'émission (pas de réponse du poste). */
+    suspend fun voice(block: ByteArray): Boolean = send(Proto.AUDIO, block)
+
+    suspend fun ptt(on: Boolean, audio: Boolean = false, voice: Boolean = false): Boolean =
+        send(Proto.PTT, byteArrayOf(if (on) 1 else 0, ((if (audio) 1 else 0) or (if (voice) 2 else 0)).toByte()))
+
     /** VFO en service du RM-08 (0 = A, 1 = B ; 2 réservé), comme sa touche A/B. */
     suspend fun vfoSel(vfo: Int): Boolean = send(Proto.VFOSEL, byteArrayOf(vfo.toByte()))
 
@@ -727,8 +741,13 @@ class MessagesSession(private val context: Context, private val scope: Coroutine
         return String(p, from, n, Charsets.ISO_8859_1).trim()
     }
 
+    /** Où va le son reçu du poste (trames AUDIO), s'il est écouté. */
+    @Volatile var onAudio: ((ByteArray) -> Unit)? = null
+
     private fun dispatch(r: Reply) {
         val type = r.type and 0x7F
+        // Son reçu par le poste : droit au haut-parleur du téléphone
+        if (type == Proto.AUDIO) { onAudio?.invoke(r.payload); return }
         // Un POLL vide (rien en attente) porte l'état du poste : fréquence,
         // RSSI, mode, émission SSTV. On ralentit, pas de log (trop de bruit).
         if (type == Proto.POLL) {

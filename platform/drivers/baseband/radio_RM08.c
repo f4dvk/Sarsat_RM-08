@@ -43,9 +43,18 @@
 
 /* speaker: amplifier PE4 and, on the RM-08, PB3 (pinmap.h) */
 /* on: the stock audio-on state (0x08023A7C: PE1 low, PB8 high) with PB3 */
+bool rm08bt_spkOff(void);               /* bt_RM08.c: the audio goes to the module only */
+void rm08bt_rxAudio(bool open);
+bool rm08bt_txAudio(bool on);
+bool rm08bt_appVoice(void);
+bool rm08_voiceRun(bool on);
 static inline void spkOn(void)
 {
-    gpio_setPin(AUDIO_AMP_PWR);
+    /* Bluetooth audio link up: the amplifier stays off, the module is told
+     * that there is something to hear (stock 0x0800A5B8) */
+    if(rm08bt_spkOff()) gpio_clearPin(AUDIO_AMP_PWR);
+    else               gpio_setPin(AUDIO_AMP_PWR);
+    rm08bt_rxAudio(true);
     gpio_setPin(AUDIO_SPK_EN);
     gpio_clearPin(AUDIO_MUTE);
     gpio_setPin(AUDIO_MIC_SEL);
@@ -55,7 +64,7 @@ static inline void spkOn(void)
  * lowers the speaker, PB8 does nothing to it; PB3 low cuts the audio of the
  * chips to both. So PB3 stays high for the whole reception (startRx), low
  * out of it (init, TX, radio off): the decoders hear with the squelch closed */
-static inline void spkOff(void) { gpio_clearPin(AUDIO_AMP_PWR); }
+static inline void spkOff(void) { gpio_clearPin(AUDIO_AMP_PWR); rm08bt_rxAudio(false); }
 
 #define DEC_AF_BASE 0xB230      /* register 0x48 of the decoders: Gain2 = 35 */
 #define FM_AF_DAC   0x05        /* FM listening: DAC gain of 0x48 (Gain2 59), see setBandwidth */
@@ -913,9 +922,12 @@ void rm08_rfDiag(char *s, size_t n)
              (unsigned) r, (unsigned) nz, (unsigned) g, pp, (unsigned) ((hi + lo) / 2u));
 }
 
+static void micZeroInit(void);
+
 void radio_init(const rtxStatus_t *rtxState)
 {
     config = rtxState;
+    micZeroInit();
 
     /* bus idle: both chips deselected, clock low, data driven */
     gpio_setPin(BK_CS_A);
@@ -1436,6 +1448,47 @@ uint8_t radio_rm08TxApc(void)
     return txApcNow;
 }
 
+/*
+ * CB and 26-30 MHz (FM). V0.15 sends everything
+ * below 100 MHz as its band 4 (0x08016CF4): chip B, receive path PE13,
+ * transmit path PE14 (0x0801E0A4), the third antenna socket of the radio
+ * (27 MHz); its transmit set-up has nothing else for that band (0x0801FF38,
+ * 0x0801F0A0), only the power: the table of 18-90 MHz below.
+ */
+/* Transmission allowed from 26 to 30 MHz (user, 2026-12-18): the CB and the
+ * 10 m band among them */
+#define LOWTX_LO 26000000u
+#define LOWTX_HI 30000000u
+
+static inline bool isLowTx(freq_t f)
+{
+    return (f >= LOWTX_LO) && (f <= LOWTX_HI);
+}
+
+/* Levels of 26-30 MHz, set in the firmware (user, 2026-12-18: "L 1 W, M
+ * 2.5 W", then "le max possible sans saturer"; 5 W the maker's figure),
+ * from the high entry of the factory calibration. Measured at 27 MHz into
+ * 50 ohms: 0x45 0.3 W, 0x4F 0.7 W, 0x54 1 W, 0x66 4.3 W, 0x7D 5.5 W, 0x8C
+ * 5.5 W (and no more whatever the Service trim, on a supply set too low):
+ * about 0.35 dB per count. On a supply set right, 7 W at 0x8C, with what
+ * looked like self-oscillation; then "baisser legerement ... equivalent a -3
+ * dans menu service": 3 steps of 2 under 0x8C, 0x86 (9 over the factory
+ * value): "puissance Ok, max 7w". 2.5 W about 0x5F (30 under it), 1 W 0x54 (41 under it). */
+#define LOWTX_H_OVER  9u
+#define LOWTX_M_UNDER 30u
+#define LOWTX_L_UNDER 41u
+
+/* index in the 18-90 MHz tables (V0.15 0x0801F640): one entry for 15-23
+ * MHz, one per MHz from 24 to 31, one for 32-39, one per 10 MHz above */
+TX_COLD static uint32_t lowIdx(uint32_t mhz)
+{
+    if(mhz <= 23) return 0;
+    if(mhz <= 31) return mhz - 23;
+    if(mhz <= 39) return 9;
+    uint32_t i = 10 + (mhz - 40) / 10;
+    return (i > 15) ? 15 : i;
+}
+
 /* APC value for the frequency and the level (0 low, 1 medium, 2 high); 0
  * when the calibration cannot be read: no power then */
 TX_COLD static uint8_t txApc(freq_t freq, uint8_t level)
@@ -1443,12 +1496,60 @@ TX_COLD static uint8_t txApc(freq_t freq, uint8_t level)
     uint32_t mhz   = freq / 1000000u;
     uint32_t group = (level >= 2) ? 0 : ((level == 1) ? 1 : 2);
     uint32_t blk, idx;
+    if(freq < 130000000u)
+    {
+        /* 18-90 MHz: 0xF190 high, 0xF1A0 medium, 0xF1B0 low (V0.15
+         * 0x0801F640; the user's radio, 27 MHz: 0x7D / 0x4F / 0x45). An
+         * entry left blank (0xFF: 26, 28 and 30 MHz at high on the user's
+         * radio) would put the APC at its top in V0.15: the nearest one
+         * instead. */
+        if((freq < 18000000u) || (freq > 90000000u)) return 0;
+        idx = lowIdx(mhz);
+        /* 26-30 MHz: the high entry, medium and low from it (above) */
+        if(isLowTx(freq)) group = 0;
+        uint32_t a = 0xF190u + group * 16u;
+        uint8_t v = 0xFF;
+        static const int8_t near[5] = { 0, 1, -1, 2, -2 };
+        for(uint8_t k = 0; (k < 5) && (v == 0xFF); k++)
+        {
+            int32_t i = (int32_t) idx + near[k];
+            if((i < 0) || (i > 15)) continue;
+            if(calRead(a + (uint32_t) i, &v, 1) != 0) return 0;
+        }
+        if((v == 0xFF) || (v < 0x20)) return 0;
+        if(isLowTx(freq))
+        {
+            if(level >= 2) return (uint8_t) ((v + LOWTX_H_OVER > 0xFFu) ? 0xFFu : v + LOWTX_H_OVER);
+            uint32_t under = (level == 1) ? LOWTX_M_UNDER : LOWTX_L_UNDER;
+            if(v < under + 0x20u) return 0;
+            v = (uint8_t) (v - under);
+        }
+        return v;
+    }
     if(freq < VHF_TOP) { blk = 1; idx = (mhz >= 130) ? (mhz - 130) / 3 : 0; if(idx > 15) idx = 15; }
     else               { blk = 0; idx = (mhz >= 400) ? (mhz - 400) / 10 : 0; if(idx > 12) idx = 12; }
 
     uint8_t v = 0;
     if(calRead(0xF000u + (group * 4u + blk) * 16u + idx, &v, 1) != 0) return 0;
     if((v == 0xFF) || (v < 0x20)) return 0;         /* blank or absurd */
+    /* medium and low under the factory calibration (user, 2026-12-18: "M
+     * 10 W, L 5 W" on both bands; high kept, 25 W VHF, 22 W UHF). Measured
+     * into 50 ohms with the factory values (this radio: VHF H D2 / M B4 / L
+     * 82, UHF H EB / M C8 / L 4B): VHF 25 / 18 / 8 W, UHF 22 / 18 / 5 W. The
+     * power about straight with the APC on each band; then measured: VHF
+     * 0x74 5.4 W, 0x8C 9.7 W, UHF 0x7B 7.8 W (UHF bends under 18 W), and
+     * set between the nearest points: VHF 10 W at 0x8D (39 under the
+     * factory medium), 5 W at 0x72 (16 under the low); UHF 10 W at 0x8D
+     * (59 under the medium), 5 W at the low itself. Service -> PwrL / PwrM
+     * / PwrH still trims each band. */
+    if(level < 2)
+    {
+        static const uint8_t under[2][2] = { { 0, 59 },     /* UHF: L, M */
+                                             { 16, 39 } };  /* VHF: L, M */
+        uint8_t u = under[blk][level];
+        if(v < u + 0x20u) return 0;
+        v = (uint8_t) (v - u);
+    }
     return v;
 }
 
@@ -1461,7 +1562,10 @@ TX_COLD static uint16_t txGain36(freq_t freq, uint8_t level)
     uint32_t mhz   = freq / 1000000u;
     uint32_t group = (level >= 2) ? 0 : ((level == 1) ? 1 : 2);
     uint32_t blk, idx;
-    if(freq < VHF_TOP) { blk = 1; idx = (mhz >= 130) ? (mhz - 130) / 3 : 0; if(idx > 15) idx = 15; }
+    /* 18-90 MHz: the VHF gain tables with the index of the low band (V0.15
+     * 0x0801F640 reads both from the same pointers) */
+    if(freq < 130000000u) { blk = 1; idx = lowIdx(mhz); }
+    else if(freq < VHF_TOP) { blk = 1; idx = (mhz >= 130) ? (mhz - 130) / 3 : 0; if(idx > 15) idx = 15; }
     else               { blk = 0; idx = (mhz >= 400) ? (mhz - 400) / 10 : 0; if(idx > 15) idx = 15; }
     uint8_t g = 0;
     if(calRead(0xF300u + (group * 4u + blk) * 16u + idx, &g, 1) != 0) g = 0;
@@ -1474,7 +1578,8 @@ TX_COLD static uint8_t txApcTrim(freq_t freq, uint8_t level)
 {
     int32_t apc = txApc(freq, level);
     if(apc == 0) return 0;
-    apc += 2 * config->pwrTrim[((freq < 300000000) ? 0 : 3) + level];
+    /* 26-30 MHz: its own trims (this session only, ui_v6.c ui_lowTrim) */
+    apc += 2 * config->pwrTrim[(isLowTx(freq) ? 6 : (freq < 300000000) ? 0 : 3) + level];
     if(apc < 0)    apc = 0;
     if(apc > 0xFF) apc = 0xFF;
     return (uint8_t) apc;
@@ -1535,9 +1640,8 @@ TX_COLD static void txLink(void)
  * Tone1 at its lowest gain (1) -- its lowest one already gave 3.5 kHz with
  * REG_40 at 0x50A. REG_40 is not linear, the deviation goes as its cube
  * (RM-08, the user's meter: 1106 -> 2.2 kHz, 1228 -> 3.0, 1276 -> 3.3,
- * 1290 -> 3.5, 1326 -> 3.6). 1228: 3.0 kHz on the RM-08, 2.94 kHz on the
- * RM-08 (LibreSDR, 144.800 MHz) -- the deviation is made inside the chip,
- * whatever the board. */
+ * 1290 -> 3.5, 1326 -> 3.6). 1228: 3.0 kHz -- the deviation is made inside
+ * the chip. The SSTV tones (radio_rm08SstvGo) go out at the same level. */
 #define AFSK_DEV 1228u
 
 static afsk_tx_t *volatile afskTx   = NULL;
@@ -1550,11 +1654,85 @@ static uint16_t toneWord(uint32_t hz)
     return (uint16_t) ((hz * 1032444u + 50000u) / 100000u);
 }
 
+/*
+ * SSTV by Tone1 (RM-08): the thread queues the tones ahead, one entry
+ * (word << 16) | length in ticks of 2 MHz (at most 20000: the 16-bit dates
+ * below stay apart by less than half a turn), word 0 = no tone, the carrier
+ * alone. TMR5 runs free, its compare 1 comes at the start of each entry; the
+ * dates are absolute: an entry the interrupt comes too late for is skipped
+ * and the next ones keep their dates, the picture does not lean. The bus
+ * held by a thread (a read, ~250 us) delays the write of the next tone only
+ * (host bench tests/sstv_tx/bk.c, the five modes decoded, 2026-12-18).
+ */
+static volatile uint32_t *volatile sqBuf = NULL;
+static uint16_t           sqSize = 0;
+static volatile uint16_t  sqRd   = 0;
+static volatile uint16_t  sqWr   = 0;
+static volatile bool      sqEnd  = false;   /* the thread queued its last tone */
+static volatile bool      sqDone = false;   /* and it was played             */
+static uint16_t           sqDue  = 0;       /* date of the next entry        */
+static uint16_t           sqCur  = 0;       /* word on the chip, 0: Tone1 off */
+static volatile uint16_t  sqLate = 0;       /* entries over before their turn */
+static volatile uint16_t  sqDry  = 0;       /* the queue found empty          */
+
+static void sstvIrq(void)
+{
+    /* a flag left by the last pass, before the date */
+    if((int16_t) (uint16_t) (sqDue - (uint16_t) TIM5->CNT) > 0) return;
+    for(uint8_t k = 0; k < 16; k++)
+    {
+        uint16_t rd = sqRd;
+        if(rd == sqWr)
+        {
+            if(sqEnd)
+            {
+                TIM5->CR1  = 0;
+                TIM5->DIER = 0;
+                sqDone     = true;
+                return;
+            }
+            /* empty: the tone goes on, the timeline starts again 1 ms on */
+            if(sqDry < 0xFFFFu) sqDry++;
+            sqDue      = (uint16_t) (TIM5->CNT + 2000u);
+            TIM5->CCR1 = sqDue;
+            return;
+        }
+        uint32_t e   = sqBuf[rd];
+        uint16_t end = (uint16_t) (sqDue + (uint16_t) e);
+        sqRd  = (uint16_t) ((rd + 1u == sqSize) ? 0u : rd + 1u);
+        sqDue = end;
+        if((int16_t) (uint16_t) ((uint16_t) TIM5->CNT - end) >= 0)
+        {
+            if(sqLate < 0xFFFFu) sqLate++;
+            continue;
+        }
+        uint16_t w = (uint16_t) (e >> 16);
+        if(w != sqCur)
+        {
+            if(w == 0) bkWriteRaw(cur, 0x70, 0x0000);
+            else
+            {
+                bkWriteRaw(cur, 0x71, w);
+                if(sqCur == 0) bkWriteRaw(cur, 0x70, 0x8100);   /* gain 1 */
+            }
+            sqCur = w;
+        }
+        TIM5->CCR1 = end;
+        if((int16_t) (uint16_t) (end - (uint16_t) TIM5->CNT) > 0) return;
+    }
+    TIM5->CCR1 = (uint16_t) (TIM5->CNT + 4u);   /* more to catch up: again */
+}
+
 void TIM5_IRQHandler(void) __asm__("_Z15TIM5_IRQHandlerv");
 
 void __attribute__((used)) TIM5_IRQHandler(void)
 {
     TIM5->SR = 0;
+    if(sqBuf != NULL)
+    {
+        sstvIrq();
+        return;
+    }
     afsk_tx_t *t = afskTx;
     if(t == NULL) return;
     int tone = afsk_nextTone(t);
@@ -1619,12 +1797,126 @@ void radio_rm08AfskStop(void)
     }
     NVIC_ClearPendingIRQ(TIM5_IRQn);
     afskTx = NULL;
+    sqBuf  = NULL;
+}
+
+/* SSTV: the queue (size entries, memory of the caller), empty; the thread
+ * fills it with radio_rm08SstvPut before radio_rm08SstvGo */
+TX_COLD void radio_rm08SstvOpen(uint32_t *q, uint16_t size)
+{
+    radio_rm08AfskStop();
+    sqSize = size;
+    sqRd   = 0;
+    sqWr   = 0;
+    sqEnd  = false;
+    sqDone = false;
+    sqLate = 0;
+    sqDry  = 0;
+    sqBuf  = q;                             /* the interrupt is off: no harm */
+}
+
+/* free entries of the queue */
+TX_COLD uint16_t radio_rm08SstvRoom(void)
+{
+    if(sqSize == 0) return 0;
+    return (uint16_t) ((sqRd + sqSize - sqWr - 1u) % sqSize);
+}
+
+/* n entries behind the others (room checked by the caller) */
+TX_COLD void radio_rm08SstvPut(const uint32_t *e, uint16_t n)
+{
+    uint16_t wr = sqWr;
+    for(uint16_t i = 0; i < n; i++)
+    {
+        sqBuf[wr] = e[i];
+        wr = (uint16_t) ((wr + 1u == sqSize) ? 0u : wr + 1u);
+    }
+    __DMB();
+    sqWr = wr;
+}
+
+/* the queue played on the running transmission, from Tone1 as txSource left
+ * it (on, at the tone of radio_rm08BkTone) */
+TX_COLD bool radio_rm08SstvGo(void)
+{
+    if(!ready || (radioStatus != TX) || !bkTone || (sqBuf == NULL)) return false;
+    sqCur = toneWord(bkReqHz);
+    RCC->APB1ENR |= RCC_APB1ENR_TIM5EN;
+    __DSB();
+    TIM5->CR1   = 0;
+    TIM5->DIER  = 0;
+    TIM5->PSC   = (uint16_t) (SystemCoreClock / 2000000u - 1u);  /* 2 MHz */
+    TIM5->ARR   = 0xFFFFu;
+    TIM5->CCMR1 = 0;                        /* compare 1, no output */
+    TIM5->CCER  = 0;
+    TIM5->CNT   = 0;
+    TIM5->EGR   = 1;
+    TIM5->SR    = 0;
+    sqDue       = 100;                      /* 50 us */
+    TIM5->CCR1  = sqDue;
+    TIM5->DIER  = 2;                        /* compare 1 interrupt */
+    NVIC_SetPriority(TIM5_IRQn, 3);
+    NVIC_ClearPendingIRQ(TIM5_IRQn);
+    NVIC_EnableIRQ(TIM5_IRQn);
+    TIM5->CR1   = 1;
+    return true;
+}
+
+/* no more tones: done once the queue is played */
+TX_COLD void radio_rm08SstvEnd(void)
+{
+    sqEnd = true;
+}
+
+TX_COLD bool radio_rm08SstvDone(void)
+{
+    return sqDone;
+}
+
+/* entries skipped (late) << 16 | times the queue was found empty */
+TX_COLD uint32_t radio_rm08SstvStats(void)
+{
+    return ((uint32_t) sqLate << 16) | sqDry;
 }
 
 /* Audio source of the transmission: the microphone goes straight to the
  * chip (PB8 low selects the radio microphone, unless an accessory is
- * plugged); the audio of the MCU (1750 Hz, APRS, SSTV) comes from DAC
- * channel 1 with PC12 high (open firmware, board_packet_audio) */
+ * plugged); the tones of the MCU (1750 Hz, APRS, SSTV) are made by Tone1 of
+ * the chip. The DAC 1 path of the family (PC12 high) is kept below for the
+ * other sources, it is not proven on this board. */
+/* the 0 dB of "Mic": 0x7D counts (half a dB each) under the factory value */
+#define MIC_ZERO_UNDER 19
+
+/* the factory 0x7D value of this radio (calibration 0xF210), read once at
+ * start (radio_init) */
+static uint8_t micCal = 23;
+
+TX_COLD static void micZeroInit(void)
+{
+    uint8_t mb = 0xFF;
+    if((rm08_calRead(0xF210u, &mb, 1) == 0) && (mb != 0xFF)) micCal = mb & 0x1F;
+}
+
+/* the 0x7D value of "Mic" 0 dB: with the AGC off, MIC_ZERO_UNDER under the
+ * factory value; with the AGC on (Audio -> MicAGC), the factory value, the
+ * sound of V0.15 */
+TX_COLD static uint8_t micZero(bool agc)
+{
+    if(agc) return micCal;
+    return (micCal > MIC_ZERO_UNDER) ? (uint8_t) (micCal - MIC_ZERO_UNDER) : 0;
+}
+
+/* the range of "Mic", dB: lo and hi such that 0x7D stays 0..31, the room of
+ * the register around its 0 (user, 2026-12-18: "revoir la plage de reglage
+ * en fonction de la capacite du registre"): AGC off -2 to +13 dB on the
+ * user's radio (4 of 31), AGC on -11 to +4 dB (23 of 31) */
+TX_COLD void radio_rm08MicRange(bool agc, int8_t *lo, int8_t *hi)
+{
+    uint8_t z = micZero(agc);
+    *lo = (int8_t) -(int8_t) (z / 2u);
+    *hi = (int8_t) ((31u - z) / 2u);
+}
+
 TX_COLD static void txSource(void)
 {
     bool key = (config->txMcu == 2) && config->tonePtt;
@@ -1676,16 +1968,48 @@ TX_COLD static void txSource(void)
          * 0x08012508 loads it, 0x0801F05C sets 0x7D bits 4:0 with it, its
          * menu moving it by 5 either way): 0x37 on the user's radio, 23 --
          * 31 was some 4 dB too strong (user, 2026-12-14) */
-        int32_t base = 23;
-        uint8_t mb   = 0xFF;
-        if((rm08_calRead(0xF210u, &mb, 1) == 0) && (mb != 0xFF)) base = mb & 0x1F;
-        int32_t mic = base + 2 * (int32_t) config->micGain;
+        /* "Mic" did not seem to act (user, 2026-12-18): the microphone AGC
+         * of the chip (register 0x19 bit 15 clear, 0x1041 as V0.15 writes
+         * it) brought the level back whatever 0x7D said. Off for the voice
+         * (0x9041), so that the setting acts; and its 0 under the factory
+         * value: 3 dB ("mettre le 0 a -3 dB de la valeur actuelle"), then
+         * 3 dB more ("le micro gain 0 peut encore avoir 3db de moins,
+         * laisser la plage de reglage comme elle est"), then 3.5 dB more
+         * ("peux-tu encore baisser le 0 de 3 a 4 db"): 19 counts of 0x7D, 4
+         * on the user's radio; "Mic" covers the rest of the register around
+         * it (micZero above). */
+        bool    agc = (config->micAgc != 0);
+        int8_t  lo, hi;
+        radio_rm08MicRange(agc, &lo, &hi);
+        int32_t g = config->micGain;        /* a value of a former range */
+        if(g < lo) g = lo;
+        if(g > hi) g = hi;
+        int32_t mic = (int32_t) micZero(agc) + 2 * g;
         if(mic < 0)  mic = 0;
         if(mic > 31) mic = 31;
+        /* the voice only: the tones of the chip (APRS, SSTV, 1750) do not
+         * go through the microphone input, the reception does not use it */
+        writeReg(0x19, agc ? 0x1041 : 0x9041);
         writeReg(0x7D, (uint16_t) (0xE920 | mic));
         gpio_clearPin(AUDIO_DAC_SEL);
-        if(1) gpio_clearPin(AUDIO_MIC_SEL);
-        else                               gpio_setPin(AUDIO_MIC_SEL);
+        /* voice of the Bluetooth audio link (key of the application or of
+         * the headset): the radio microphone is left out, the module is
+         * told to pass the voice (stock 0x08009E4C) */
+        if(rm08bt_appVoice() && rm08_voiceRun(true))
+        {
+            /* voice of the application, sent as data: DAC of the MCU in
+             * place of the microphone (chain measured 2026-12-18) */
+            /* flat from 500 Hz to 3 kHz, no limiter of the chip in the way
+             * (measured on a load, 2026-12-18: level 24 = 3.4 kHz for a full
+             * scale): the application shapes and limits the voice, the level
+             * sets the ceiling, 4.5 kHz wide and 2.25 kHz narrow */
+            void rm08_voiceLevel(uint16_t q8);
+            rm08_voiceLevel((config->bandwidth == BW_25) ? 32 : 16);
+            gpio_setPin(AUDIO_MIC_SEL);
+            gpio_setPin(AUDIO_DAC_SEL);
+        }
+        else if(rm08bt_txAudio(true)) gpio_setPin(AUDIO_MIC_SEL);
+        else                          gpio_clearPin(AUDIO_MIC_SEL);
     }
     else
     {
@@ -1705,6 +2029,7 @@ TX_COLD static void txSource(void)
         uint8_t l = config->aprsLevel;
         if((l < 1) || (l > 15)) l = 5;
         if(config->txMcu == 2)  l = 5;
+        writeReg(0x19, 0x1041);             /* as before: AGC of the input on */
         writeReg(0x7D, 0xE93F);
         rd55dac_setLevel(q8[l - 1]);
         gpio_setPin(AUDIO_MIC_SEL);
@@ -1726,20 +2051,19 @@ TX_COLD void radio_enableTx()
     if(opMode != OPMODE_FM) return;
     if(config->fmAm != 0) return;
 
-    /* the two bands of the power amplifier; the HF segment is left out */
+    /* the two bands of the power amplifier, and 26-30 MHz on the 27 MHz output */
     freq_t freq = config->txFrequency;
     if(!(((freq >= 136000000) && (freq <= 174000000)) ||
-         ((freq >= 400000000) && (freq <= 520000000)))) return;
+         ((freq >= 400000000) && (freq <= 520000000)) || isLowTx(freq))) return;
     #ifdef RM08_TX_BENCH
     /* RM-08 first transmissions, into a dummy load (hwconfig.h): the PTT
-     * held, the 1750 key, or the audio of the MCU (APRS beacon, digipeater,
-     * calibration tone: the path of the RM-08, DAC 1 with PC12 high, user
-     * 2026-12-17) -- the link never keys it --, 144-146 and 430-440 MHz
-     * only; the three levels (measured 2026-12-14 at 145.5 MHz: 7.7 / 17 /
-     * 22.4 W, 3.5 A at high) */
+     * held, the 1750 key, or the tones of the MCU (APRS beacon, digipeater,
+     * SSTV, calibration tone: Tone1 of the chip) -- the link never keys it
+     * --, 144-146, 430-440 and 26-30 MHz only; the three levels
+     * (VHF 25 / 10 / 5 W, UHF 22 / 10 / 5 W: txApc; 27 MHz: LOWTX_ above) */
     if(!platform_getPttStatus() && !config->tonePtt && (config->txMcu == 0)) return;
     if(!(((freq >= 144000000) && (freq <= 146000000)) ||
-         ((freq >= 430000000) && (freq <= 440000000)))) return;
+         ((freq >= 430000000) && (freq <= 440000000)) || isLowTx(freq))) return;
     #endif
     forceSel = 0;                           /* bench forcing never in TX */
     uint8_t chip = chipFor(freq);
@@ -1772,8 +2096,10 @@ TX_COLD void radio_enableTx()
     delayMs(10);
 
     cur = chip;
-    if(freq < VHF_TOP) rfSet(RF_VHF_TX);
-    else               rfSet(RF_UHF_TX);
+    int8_t txPath = pathFor(freq);
+    if(txPath == 2)      rfSet(RF_HF_TX);   /* PE14: the 27 MHz output */
+    else if(txPath == 0) rfSet(RF_VHF_TX);
+    else                 rfSet(RF_UHF_TX);
 
     for(size_t i = 0; i < sizeof(txSetup) / sizeof(txSetup[0]); i++)
         writeReg((uint8_t) txSetup[i][0], txSetup[i][1]);
@@ -1852,6 +2178,8 @@ void radio_disableRtx()
     DAC->DHR12R2 = 0;                       /* PA power: none, first */
     txApcNow     = 0;
     radio_rm08AfskStop();                   /* Tone1 AFSK: no more bits */
+    (void) rm08bt_txAudio(false);
+    (void) rm08_voiceRun(false);
     gpio_setPin(AUDIO_MIC_SEL);
     gpio_clearPin(AUDIO_DAC_SEL);
     if(ready)

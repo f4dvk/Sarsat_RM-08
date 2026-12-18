@@ -1653,7 +1653,7 @@ static void rm08Panel(void)
         for(uint8_t i = 0; (i < 3) && (h != 0); i++)
             if((i != sel) && (p.vfo[i].rxHz == h)) { p.vfo[i].heard = 1; p.rxRow = (int8_t) i; }
     }
-    p.stepHz = freq_steps[(last_state.step_index < n_freq_steps) ? last_state.step_index : 4];
+    p.stepHz = freq_steps[v6_stepIdx(&last_state)];   /* 26-30 MHz: their own */
     p.sql    = last_state.settings.sqlLevel;
 
     /* left of the status bar, where the "VFO A" tab used to be (user,
@@ -1673,6 +1673,12 @@ static void rm08Panel(void)
          * the application in the last ten seconds says it is */
         uint32_t last = btlink_lastFrame();
         p.bt = ((last != 0) && (((uint32_t) now - last) < 10000u)) ? 2 : 1;
+        #ifdef PLATFORM_RM08
+        extern bool rm08bt_audio(void);
+        extern void rm08bt_store(void);
+        rm08bt_store();
+        if(rm08bt_audio()) p.bt = 2;        /* audio link with a phone or a headset */
+        #endif
     }
     {
         uint32_t bcn = 0;
@@ -2339,6 +2345,17 @@ void ui_updateFSM(bool *sync_rtx)
      * while the screen is in standby */
     if(state.ui_screen == MAIN_SAT) sat_tick(sync_rtx);
     else                            sat_away();
+    if(state.ui_screen == MENU_CONTACTS)
+    {
+        /* the list of the Bluetooth headsets fills as the search goes,
+         * and follows the link: drawn again when what it shows changes */
+        extern uint8_t rm08bt_listCount(void);
+        extern uint8_t rm08bt_scanState(void);
+        extern bool rm08bt_audio(void);
+        static uint8_t btSeen = 0xFF;
+        uint8_t now8 = (uint8_t) ((rm08bt_listCount() << 3) | (rm08bt_scanState() << 1) | (rm08bt_audio() ? 1 : 0));
+        if(now8 != btSeen) { btSeen = now8; redraw_needed = true; }
+    }
 #endif
 
 #ifdef PLATFORM_RD55
@@ -3133,28 +3150,20 @@ void ui_updateFSM(bool *sync_rtx)
                             }
                         }
                     }
-                    else if(msg.keys & KEY_UP || msg.keys & KNOB_RIGHT)
+                    else if((msg.keys & (KEY_UP | KNOB_RIGHT | KEY_DOWN | KNOB_LEFT)) != 0)
                     {
-                        // Increment TX and RX frequency of 12.5KHz
-                        if(_ui_freq_check_limits(state.channel.rx_frequency + freq_steps[state.step_index]) &&
-                           _ui_freq_check_limits(state.channel.tx_frequency + freq_steps[state.step_index]))
+                        /* one step onto the step's grid, up or down: a typed
+                         * frequency off the grid goes to the next grid value
+                         * first (ui_v6.c v6_stepMove); TX follows RX */
+                        int    dir = (msg.keys & (KEY_UP | KNOB_RIGHT)) ? 1 : -1;
+                        freq_t rx  = state.channel.rx_frequency;
+                        freq_t nrx = v6_stepMove(rx, dir);
+                        freq_t ntx = (freq_t) ((int64_t) state.channel.tx_frequency +
+                                               ((int64_t) nrx - (int64_t) rx));
+                        if((nrx != rx) && _ui_freq_check_limits(nrx) && _ui_freq_check_limits(ntx))
                         {
-                            state.channel.rx_frequency += freq_steps[state.step_index];
-                            state.channel.tx_frequency += freq_steps[state.step_index];
-                            *sync_rtx = true;
-                            vp_announceFrequencies(state.channel.rx_frequency,
-                                                   state.channel.tx_frequency,
-                                                   queueFlags);
-                        }
-                    }
-                    else if(msg.keys & KEY_DOWN || msg.keys & KNOB_LEFT)
-                    {
-                        // Decrement TX and RX frequency of 12.5KHz
-                        if(_ui_freq_check_limits(state.channel.rx_frequency - freq_steps[state.step_index]) &&
-                           _ui_freq_check_limits(state.channel.tx_frequency - freq_steps[state.step_index]))
-                        {
-                            state.channel.rx_frequency -= freq_steps[state.step_index];
-                            state.channel.tx_frequency -= freq_steps[state.step_index];
+                            state.channel.rx_frequency = nrx;
+                            state.channel.tx_frequency = ntx;
                             *sync_rtx = true;
                             vp_announceFrequencies(state.channel.rx_frequency,
                                                    state.channel.tx_frequency,
@@ -3354,6 +3363,44 @@ void ui_updateFSM(bool *sync_rtx)
             case MENU_CHANNEL:
             // Contacts menu screen
             case MENU_CONTACTS:
+                #ifdef PLATFORM_RM08
+                if(state.ui_screen == MENU_CONTACTS)
+                {
+                    /* RM-08: the list of the Bluetooth headsets (ui_menu.c) */
+                    extern uint8_t rm08bt_listCount(void);
+                    extern void rm08bt_listConnect(uint8_t i);
+                    extern void rm08bt_listDelete(uint8_t i);
+                    extern uint8_t ui_btListDel;
+                    uint8_t n = rm08bt_listCount();
+                    if(ui_state.menu_selected >= n) ui_state.menu_selected = (n > 0) ? (uint8_t) (n - 1) : 0;
+                    bool del = (msg.keys & KEY_HASH) && !msg.long_press;
+                    if((msg.keys != 0) && !del) ui_btListDel = 0xFF;
+                    if((msg.keys & KEY_UP) || (msg.keys & KNOB_LEFT))
+                    {
+                        if(n > 0) ui_state.menu_selected = (ui_state.menu_selected == 0) ? (uint8_t) (n - 1) : (uint8_t) (ui_state.menu_selected - 1);
+                    }
+                    else if((msg.keys & KEY_DOWN) || (msg.keys & KNOB_RIGHT))
+                    {
+                        if(n > 0) ui_state.menu_selected = (uint8_t) ((ui_state.menu_selected + 1) % n);
+                    }
+                    else if((msg.keys & KEY_ENTER) && !msg.long_press)
+                    {
+                        if(n > 0) rm08bt_listConnect(ui_state.menu_selected);
+                    }
+                    else if(del && (n > 0))
+                    {
+                        if(ui_btListDel != ui_state.menu_selected) ui_btListDel = ui_state.menu_selected;
+                        else
+                        {
+                            rm08bt_listDelete(ui_state.menu_selected);
+                            ui_btListDel = 0xFF;
+                        }
+                    }
+                    else if(msg.keys & KEY_ESC)
+                        _ui_menuBack(MENU_TOP);
+                    break;
+                }
+                #endif
                 #ifdef PLATFORM_RD55
                 if((msg.keys != 0) && !(msg.keys & KEY_STAR)) ui_chListDelAt = -3000;
                 #endif

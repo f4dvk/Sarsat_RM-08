@@ -139,7 +139,7 @@ private:
     uint8_t          aprsCalLvl; ///< Level the tone was keyed with
     uint32_t         aprsCalPh;  ///< Tone phase
     uint32_t         aprsCalMw;  ///< Carrier only at this power, 0 = 2200 Hz tone
-    int8_t           aprsCalTrim[6]; ///< Power trims the carrier was keyed with
+    int8_t           aprsCalTrim[9]; ///< Power trims the carrier was keyed with
 };
 
 #endif /* OPMODE_FM_H */

@@ -35,8 +35,9 @@ color_t th_color(void)       { return cur; }
 
 color_t th_catColor(uint8_t cat)
 {
-    static const color_t cats[6] =
+    static const color_t cats[7] =
     {
+        { 70, 150, 255, 255},   /* Bluetooth (RM-08): blue, index 6 */
         {  0, 224, 255, 255},   /* Channels: cyan     */
         { 40, 255, 120, 255},   /* Radio: green       */
         {255, 176,   0, 255},   /* Audio: amber       */
@@ -44,7 +45,7 @@ color_t th_catColor(uint8_t cat)
         {255,  64, 200, 255},   /* Modes: magenta     */
         {255, 110,  60, 255},   /* Service: orange    */
     };
-    return cats[cat % 6];
+    return (cat == 6) ? cats[0] : cats[1 + cat % 6];
 }
 
 color_t th_modeColor(uint8_t kind)
@@ -402,23 +403,12 @@ static void statusBar(const char *title, color_t chip, bool gradient, bool locke
     }
 
 
-    /* RM-08, a mobile: its supply voltage only, against the right edge
-     * (user, 2026-12-14) */
-    int16_t xr = (int16_t) (SCREEN_W - 3);
-    {
-        char v[10];
-        snprintf(v, sizeof(v), "%u.%uV", last_state.v_bat / 1000,
-                 (last_state.v_bat % 1000) / 100);
-        int16_t vl = (int16_t) (xr - gfx_getTextWidth(FONT_SIZE_6PT, v));
-        if(vl >= x + 1)
-        {
-            th_textR(xr, 10, FONT_SIZE_6PT, th_text, v);
-            xr = vl;
-        }
-    }
+    /* RM-08, a mobile: no supply voltage (its divider stops at 12 V, user
+     * 2026-12-18: "enlever l'affichage de la tension") */
 
 #ifdef CONFIG_RTC
-    /* clock after the title, only when it clears the battery text */
+    /* clock after the title, only when it clears the right edge */
+    int16_t xr = (int16_t) (SCREEN_W - 3);
     char clk[12];
     datetime_t t = utcToLocalTime(last_state.time, last_state.settings.utc_timezone);
     snprintf(clk, sizeof(clk), "%02d:%02d", t.hour, t.minute);

@@ -72,6 +72,13 @@ static void sendFrame(uint8_t type, uint8_t seq, const uint8_t *payload, uint8_t
     rd55bt_write(out, (size_t) len + 6);
 }
 
+/* a block of received audio (RM-08): its own count as sequence number */
+void btlink_audio(const uint8_t *blk, uint8_t len)
+{
+    static uint8_t n = 0;
+    sendFrame(BTL_AUDIO, n++, blk, len);
+}
+
 /* Serial speed of the module: false where it is fixed (RD-55); the RM-08
  * driver gives its own (bt_RM08.c) */
 __attribute__((weak)) bool rd55bt_speed(uint8_t sel, uint8_t *cur)
@@ -79,6 +86,29 @@ __attribute__((weak)) bool rd55bt_speed(uint8_t sel, uint8_t *cur)
     (void) sel; (void) cur;
     return false;
 }
+
+/* key of the application: tick of its last "on" frame, 0 = released */
+static volatile uint32_t pttMs = 0;
+#define BTL_PTT_TTL 1500u
+/* audio link of the phone open: tick of the last frame saying so */
+static volatile uint32_t audMs = 0;
+bool btlink_appAudio(void)
+{
+    uint32_t t = audMs;
+    if(t == 0) return false;
+    if(((uint32_t) getTick() - t) > 5000u) { audMs = 0; return false; }
+    return true;
+}
+static volatile bool pttVoice = false;
+bool btlink_appPtt(void)
+{
+    uint32_t t = pttMs;
+    if(t == 0) return false;
+    if(((uint32_t) getTick() - t) > BTL_PTT_TTL) { pttMs = 0; return false; }
+    return true;
+}
+
+bool btlink_appVoice(void) { return btlink_appPtt() && pttVoice; }
 
 static void reply(uint8_t type, uint8_t seq, const uint8_t *payload, uint8_t len)
 {
@@ -308,7 +338,7 @@ static uint8_t statusPayload(uint8_t *r)
     else
         r[10] = 0xFF;
     #ifdef PLATFORM_RM08
-    r[11] = 2;                              /* model: RM-08 */
+    r[11] = 4;                              /* model: RM-08 (2 = the three-VFO portable) */
     r[12] = si4732_patchWhere();            /* the SSB patch of the SI4732 */
     uint32_t made = 0;
     r[13] = satt_count(&made);              /* the table of the satellites */
@@ -794,6 +824,27 @@ static void handle(uint8_t type, uint8_t seq, const uint8_t *p, uint8_t len)
             break;
 
         #ifdef PLATFORM_RM08
+        case BTL_PTT:
+        {
+            extern bool rm08bt_audio(void);
+            bool on = (len >= 1) && (p[0] == 1);
+            pttMs = on ? (((uint32_t) getTick() != 0) ? (uint32_t) getTick() : 1u) : 0u;
+            /* second byte: bit 0 = the application listens (received audio
+             * wanted), bit 1 = its voice follows this key (BTL_AUDIO blocks) */
+            if(len >= 2) audMs = (p[1] & 1) ? (((uint32_t) getTick() != 0) ? (uint32_t) getTick() : 1u) : 0u;
+            pttVoice = on && (len >= 2) && ((p[1] & 2) != 0);
+            r[0] = BTL_OK;
+            r[1] = rm08bt_audio() ? 1 : 0;
+            reply(type, seq, r, 2);
+            break;
+        }
+        case BTL_AUDIO:
+        {
+            /* voice of the application for the transmission: no answer */
+            extern void rm08_voicePut(const uint8_t *blk);
+            if(len == 163) rm08_voicePut(p);
+            break;
+        }
         case BTL_HFREAD:
             reply(type, seq, hfBuf, hfPayload(p, len));
             break;

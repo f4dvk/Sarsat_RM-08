@@ -588,10 +588,9 @@ void rm08_panelSet(const rm08Panel_t *p)
 {
     rm08Panel_t n = *p;
     if(n.active > 2) n.active = 0;
-    /* the voltage is shown in tenths: it only moves on a clear change, a
-     * reading on the edge of two tenths made the bar blink */
-    int32_t dv = (int32_t) n.vbat - (int32_t) panel.vbat;
-    if((dv > -80) && (dv < 80)) n.vbat = panel.vbat;
+    /* the voltage is not drawn any more (kept for the Bluetooth link): it
+     * never asks for a redraw */
+    panel.vbat = n.vbat;
     if(memcmp(&panel, &n, sizeof(n)) == 0) return;
     panel      = n;
     panelDirty = true;
@@ -637,7 +636,7 @@ static uint32_t barSig(void)
 {
     uint32_t x = panel.status | ((uint32_t) panel.active << 4) | (panel.locked ? 0x80u : 0u)
                | ((uint32_t) (panel.rxRow & 3) << 24) | ((panel.rxRow >= 0) ? 0x40000000u : 0u)
-               | ((uint32_t) panel.charge << 8) | ((uint32_t) (panel.vbat / 100) << 16);
+               | ((uint32_t) panel.charge << 8);
     uint32_t y = panel.gps | ((uint32_t) panel.sats << 2) | ((uint32_t) panel.bt << 8)
                | ((uint32_t) panel.bcn << 11) | ((uint32_t) panel.bcnSec << 12);
     return fnv(fnv(2166136261u, &x, sizeof(x)), &y, sizeof(y));
@@ -829,7 +828,12 @@ COLD static void drawBarLeft(void)
         }
     }
     if(panel.bt != 0)
+    {
         glyph(32, 4, 9, 15, bt, (panel.bt == 2) ? C_CYAN : C_DIM);
+        /* link up: bold as well, the same rune one pixel to the right
+         * (user, 2026-12-18) */
+        if(panel.bt == 2) glyph(33, 4, 9, 15, bt, C_CYAN);
+    }
 
     /* beacon: minutes and seconds before the next frame, magenta in the
      * last ten seconds */
@@ -849,7 +853,6 @@ COLD static void drawBar(void)
     static const char *const st[] = { "STBY", "RX", "TX" };
     static const uint16_t    sc[] = { C_DIM, C_GREEN, C_TX };
     uint8_t k = (panel.status < 3) ? panel.status : 0;
-    char s[24];
 
     fill(0, 0, MAIN_W, BAR_H, C_BG);
 
@@ -862,11 +865,8 @@ COLD static void drawBar(void)
     drawText(101, 4, 44, 16, &UbuntuRegular9pt7b, 13, panel.locked ? "LOCK" : st[k],
              panel.locked ? C_AMBER : sc[k], C_BG);
 
-    /* supply voltage, against the right edge (RM-08, a mobile: no battery
-     * gauge, user 2026-12-14) */
-    snprintf(s, sizeof(s), "%u.%uV", (unsigned) (panel.vbat / 1000),
-             (unsigned) ((panel.vbat % 1000) / 100));
-    textRight(250, MAIN_W - 4, 4, 16, &UbuntuRegular9pt7b, 13, s, C_TEXT);
+    /* no supply voltage: its divider stops at 12 V, under a mobile's 13.8 V
+     * (user, 2026-12-18: "enlever l'affichage de la tension") */
 
     /* double rule: cyan, then a short magenta accent */
     fill(0, BAR_H, MAIN_W, 1, C_CYAN);

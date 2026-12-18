@@ -16,8 +16,9 @@
  *   0x090000 -            power-on picture, then the fonts of the stock
  *                         firmware and of the bootloader (0x0E0000, 0x15C000..)
  *
- * No address of the stock code points between 0x012000 and 0x08FFFF. This
- * firmware uses 0x040000 - 0x079FFF:
+ * The stock code names few addresses between 0x012000 and 0x08FFFF (0x7F000
+ * and 0x8EA00 seen in its disassembly), none in what this firmware uses,
+ * 0x040000 - 0x079FFF:
  *
  *   0x040000 - 0x05FFFF   one picture for the SSTV transmission (IMG)
  *   0x060000 - 0x061FFF   the cross-mode history (HIST)
@@ -124,6 +125,7 @@ _Static_assert((SAT_END - SAT_START) == RM08_SAT_AREA, "RM08_SAT_AREA");
 #define REC_VFO_C    0x000C
 /* RM-08: the HF screen (core/hfmem.h) */
 #define REC_HF       0x000D
+#define REC_BTDEV    0x000E      /* RM-08: the Bluetooth headsets already connected (bt_RM08.c) */
 
 /* Sizes of the stored structures: records of another firmware version with a
  * different layout are ignored instead of being read into the wrong fields */
@@ -776,6 +778,19 @@ static int msgToSave(void)
     if(nvm_write(1, 0, REC_MSGTO, t, sizeof(t)) < 0) return -1;
     msgToCrc = crc;
     return 0;
+}
+
+/* RM-08: the list of the Bluetooth headsets known to the radio, kept by
+ * bt_RM08.c; written only when it changes */
+int rm08_btKnownLoad(void *buf, size_t len)
+{
+    if(!storageOk || !layoutOk) return -1;
+    return (nvm_read(1, 0, REC_BTDEV, buf, len) < 0) ? -1 : 0;
+}
+int rm08_btKnownSave(const void *buf, size_t len)
+{
+    if(!storageOk || !layoutOk) return -1;
+    return (nvm_write(1, 0, REC_BTDEV, buf, len) < 0) ? -1 : 0;
 }
 
 int nvm_readVfoChannelData(channel_t *channel)

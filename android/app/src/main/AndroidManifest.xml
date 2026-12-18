@@ -9,6 +9,8 @@
         android:usesPermissionFlags="neverForLocation" />
     <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <!-- RM-08 : émission par le micro du téléphone (voix envoyée en données) -->
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
     <!-- tuiles OpenStreetMap de l'onglet Carte -->
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />

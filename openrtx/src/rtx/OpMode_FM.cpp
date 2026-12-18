@@ -424,6 +424,63 @@ static volatile uint8_t sstvPct   = 0;
 static bool             sstvOn    = false;      // the transmission is a picture
 static sstv_tx_t       *sstv      = NULL;       // with its working rows behind
 static freq_t           sstvFreq  = 0;
+#ifdef PLATFORM_RM08
+/*
+ * RM-08: the picture made by Tone1 of the BK4829, as its APRS frames, at the
+ * same deviation (radio_RM08.c, AFSK_DEV): no DAC stream. The tones go in a
+ * queue the driver plays on TMR5 at 2 MHz; the thread keeps it full (at
+ * least 0.36 s ahead, the shortest points of PD120) and decodes the JPEG
+ * strips ahead in between.
+ */
+extern "C" void     radio_rm08SstvOpen(uint32_t *q, uint16_t size);
+extern "C" uint16_t radio_rm08SstvRoom(void);
+extern "C" void     radio_rm08SstvPut(const uint32_t *e, uint16_t n);
+extern "C" bool     radio_rm08SstvGo(void);
+extern "C" void     radio_rm08SstvEnd(void);
+extern "C" bool     radio_rm08SstvDone(void);
+extern "C" uint32_t radio_rm08SstvStats(void);
+static const uint32_t SSTV_BK_RATE  = 2000000;  // TMR5 ticks
+static const uint16_t SSTV_BK_Q     = 2400;     // 9.6 KB, as the DAC blocks
+static const uint32_t SSTV_BK_PIECE = 20000;    // 10 ms: longer tones cut
+static uint32_t        *sstvQ       = NULL;
+static uint16_t         sstvBkW     = 0;        // word of the tone being queued
+static uint32_t         sstvBkLeft  = 0;        // and its ticks not queued yet
+static bool             sstvBkEnd   = false;    // the last tone is queued
+// once per picture or slow anyway: out of the fast part of the flash
+#define SSTV_COLD __attribute__((section(".restext.sstvbk"), noinline))
+
+// the queue topped up from the generator
+SSTV_COLD static void sstvBkFeed(void)
+{
+    uint32_t e[64];
+    uint16_t room = radio_rm08SstvRoom();
+    while((room != 0) && !sstvBkEnd)
+    {
+        uint16_t n = 0;
+        while((n < 64) && (n < room))
+        {
+            if(sstvBkLeft == 0)
+            {
+                uint32_t hz, len;
+                if(!sstvtx_nextTone(sstv, &hz, &len))
+                {
+                    sstvBkEnd = true;
+                    break;
+                }
+                uint16_t w = (hz == 0) ? 0 : sstvtx_bkWord(hz);
+                sstvBkW    = ((hz != 0) && (w == 0)) ? 1 : w;
+                sstvBkLeft = len;
+            }
+            uint32_t pc = (sstvBkLeft > SSTV_BK_PIECE) ? SSTV_BK_PIECE : sstvBkLeft;
+            e[n++] = ((uint32_t) sstvBkW << 16) | pc;
+            sstvBkLeft -= pc;
+        }
+        if(n != 0) radio_rm08SstvPut(e, n);
+        room -= n;
+    }
+    if(sstvBkEnd) radio_rm08SstvEnd();
+}
+#endif
 
 extern "C" void sstvsend_request(uint8_t mode)
 {
@@ -520,6 +577,113 @@ extern "C" bool sstvsend_previewRow(uint16_t sy, uint16_t rows, uint16_t *out)
     return false;
 }
 
+#ifdef PLATFORM_RM08
+SSTV_COLD bool OpMode_FM::startSstvTx(rtxStatus_t *const status)
+{
+    aprsBk = true;                          // openAprsTx: the path only
+    if(!openAprsTx(status)) return false;
+
+    // the queue, then the memory a JPEG picture needs; without it when it
+    // does not fit (the logo of the firmware goes out instead)
+    sstvQ = (uint32_t *) dec_alloc(SSTV_BK_Q * sizeof(uint32_t));
+    size_t imgMem = SSTVIMG_MEM_TX;
+    sstv = (sstvQ == NULL) ? NULL
+         : (sstv_tx_t *) dec_alloc(sizeof(sstv_tx_t) + SSTV_WORK_BYTES + imgMem);
+    if((sstv == NULL) && (sstvQ != NULL))
+    {
+        imgMem = 0;
+        sstv   = (sstv_tx_t *) dec_alloc(sizeof(sstv_tx_t) + SSTV_WORK_BYTES);
+    }
+    if(sstv == NULL)
+    {
+        audioPath_release(aprsTxPath);
+        aprsTxPath = -1;
+        dec_free(sstvQ);
+        sstvQ   = NULL;
+        aprsBk  = false;
+        enterRx = true;
+        status->opStatus = OFF;
+        return false;
+    }
+
+    uint8_t *work = (uint8_t *) (sstv + 1);
+    uint16_t picW = SSTV_W, picH = SSTV_H;
+    sstvtx_size(sstvMode, &picW, &picH);
+    sstvimg_begin(state.settings.callsign, state.settings.sstv_noband == 0,
+                  (imgMem != 0) ? (void *) (work + SSTV_WORK_BYTES) : NULL, imgMem, picW);
+    sstvPv = (sstvPv_t *) dec_alloc(sizeof(sstvPv_t));     /* may not fit: no rows shown */
+    if(sstvPv != NULL) memset(sstvPv, 0, sizeof(sstvPv_t));
+    sstvtx_begin(sstv, sstvMode, SSTV_BK_RATE, TONE_KEY_AMP, sstvTxRow, work);
+    sstv->pf = sstvimg_prefetchRow;     /* JPEG decoded ahead in the idle steps */
+
+    // the queue full before the carrier
+    sstvBkLeft = 0;
+    sstvBkEnd  = false;
+    radio_rm08SstvOpen(sstvQ, SSTV_BK_Q);
+    sstvBkFeed();
+    sstvMade  = 0;
+    sstvEarly = 0;
+    sstvLost  = 0;
+
+    // carrier with Tone1 on (the leader tone), as the key tone: on the
+    // frequency in use; the queue starts with the carrier alone
+    sstvFreq = status->txFrequency;
+    radio_rm08BkTone(1900);
+    keyAprsTx(status, 0, true);
+    bool ok  = radio_rm08SstvGo();
+    aprsTxId = -1;
+
+    status->opStatus = TX;
+    aprsTxOn   = true;
+    aprsCal    = true;          // not a beacon: its state and count are left alone
+    sideTone   = false;
+    sstvOn     = true;
+    aprsTxTail = 0;
+    aprsTxT0   = getTick();
+    sstvStepT  = aprsTxT0;
+    sstvLate   = 0;
+    sstvPct    = 0;
+    sstvState  = SSTVSEND_TX;
+    if(!ok) endSstvTx(status, SSTVSEND_FAIL);
+    return aprsTxOn;
+}
+
+SSTV_COLD void OpMode_FM::stepSstvTx(rtxStatus_t *const status)
+{
+    // stopped from the menu, by the PTT or by a change of frequency
+    if(sstvStop || platform_getPttStatus() || (status->txFrequency != sstvFreq))
+    {
+        endSstvTx(status, SSTVSEND_STOPPED);
+        return;
+    }
+    if(((getTick() - aprsTxT0) > SSTV_MAX_MS) ||
+       (audioPath_getStatus(aprsTxPath) != PATH_OPEN))
+    {
+        endSstvTx(status, SSTVSEND_FAIL);
+        return;
+    }
+    if(sstvBkEnd && radio_rm08SstvDone())
+    {
+        endSstvTx(status, SSTVSEND_SENT);
+        return;
+    }
+
+    sstvBkFeed();
+    sstvPct = sstvtx_percent(sstv);
+    // tones the driver came too late for, or found missing (the line moves)
+    uint32_t st = radio_rm08SstvStats();
+    uint32_t nl = (st >> 16) + (st & 0xFFFFu);
+    sstvLate  = (uint16_t) ((nl > 999) ? 999 : nl);
+    sstvEarly = (uint16_t) (((st & 0xFFFFu) > 999) ? 999 : (st & 0xFFFFu));
+    sstvStepT = getTick();
+
+    // the JPEG ahead: one strip part a pass, two during the leader (a
+    // cropped picture may need the top strips before its first line)
+    if(!sstvBkEnd && sstvtx_prefetch(sstv) && (sstv->stage < 2))
+        sstvtx_prefetch(sstv);
+    sleepFor(0u, 20u);
+}
+#else
 bool OpMode_FM::startSstvTx(rtxStatus_t *const status)
 {
     if(!openAprsTx(status)) return false;
@@ -669,9 +833,16 @@ void OpMode_FM::stepSstvTx(rtxStatus_t *const status)
     if(outputStream_sync(aprsTxId, true) == false)
         sleepFor(0u, 40u);
 }
+#endif
 
 void OpMode_FM::endSstvTx(rtxStatus_t *const status, uint8_t result)
 {
+#ifdef PLATFORM_RM08
+    // the queue first: the interrupt of the driver reads it
+    radio_rm08AfskStop();
+    dec_free(sstvQ);
+    sstvQ = NULL;
+#endif
     // the stream first: its interrupt reads the buffer
     if(aprsTxId >= 0) audioStream_terminate(aprsTxId);
     aprsTxId = -1;

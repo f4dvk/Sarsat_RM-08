@@ -46,7 +46,13 @@ import fr.f4dvk.rd55sstv.link.LinkState
 import fr.f4dvk.rd55sstv.link.PanelVfo
 import fr.f4dvk.rd55sstv.link.RadioPanel
 import fr.f4dvk.rd55sstv.link.RadioStatus
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.foundation.gestures.detectTapGestures
+import fr.f4dvk.rd55sstv.link.AudioBridge
 
 // les couleurs de l'écran du poste
 private val ScrBg = Color(0xFF000000)
@@ -121,6 +127,84 @@ private fun step(hz: Long): String = when {
  * Un appui sur un autre VFO le met en service, sur la fréquence du VFO en
  * service ouvre le pavé numérique, sur son mode la liste des modes.
  */
+/**
+ * RM-08 : alternat et son par le téléphone. « Son » fait jouer au téléphone
+ * ce que le poste reçoit, envoyé sur la liaison de données ; un appui sur la
+ * tuile passe le poste en émission avec le micro du téléphone, le suivant
+ * revient en réception (coupure d'office après 6 minutes).
+ */
+/** Durée la plus longue d'une émission lancée par la tuile. */
+private const val PTT_MAX_MS = 6 * 60_000L
+
+@Composable
+private fun PttTile(model: MainViewModel, enabled: Boolean) {
+    val ctx = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var audio by remember { mutableStateOf(false) }
+    var down by remember { mutableStateOf(false) }
+    var note by remember { mutableStateOf("") }
+    val bridge = remember { AudioBridge() }
+    // la voix du micro : une file courte, vidée dans l'ordre vers le poste
+    val voice = remember { kotlinx.coroutines.channels.Channel<ByteArray>(6) }
+    var sent by remember { mutableStateOf(0) }
+    var lost by remember { mutableStateOf(0) }
+    var keyed by remember { mutableStateOf(false) }
+    LaunchedEffect(Unit) { for (b in voice) { if (model.messages.voice(b)) sent++ else lost++ } }
+    val ask = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { ok ->
+        if (!ok) note = "Micro du téléphone refusé : l'émission garde le micro du poste."
+    }
+    DisposableEffect(Unit) {
+        bridge.onVoice = { if (voice.trySend(it).isFailure) lost++ }
+        model.messages.onAudio = { bridge.feed(it) }
+        onDispose { model.messages.onAudio = null; bridge.transmit(false); bridge.stop(); scope.launch { model.messages.ptt(false, false) } }
+    }
+    // alternat tenu : une trame toutes les 400 ms, relâché : une trame d'arrêt
+    // la même trame demande au poste le son reçu : répétée tant qu'il est écouté
+    // garde-fou : pas d'émission oubliée, ni tenue une fois la liaison perdue
+    var cut by remember { mutableStateOf(false) }
+    LaunchedEffect(down) { if (down) { cut = false; delay(PTT_MAX_MS); cut = true; down = false } }
+    LaunchedEffect(enabled) { if (!enabled) down = false }
+    LaunchedEffect(Unit) {
+        if (ctx.checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) !=
+            android.content.pm.PackageManager.PERMISSION_GRANTED) ask.launch(android.Manifest.permission.RECORD_AUDIO)
+    }
+    LaunchedEffect(down, audio) {
+        // le micro du téléphone dès qu'il est permis, que l'écoute soit ouverte ou non
+        val mic = ctx.checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) ==
+            android.content.pm.PackageManager.PERMISSION_GRANTED
+        // bilan de l'émission précédente : blocs de voix (40 ms) partis et perdus
+        if (down) { sent = 0; lost = 0; keyed = true }
+        else if (keyed) {
+            keyed = false
+            note = if (cut) "Émission coupée d'office après 6 minutes."
+                   else if (!mic) "Micro du téléphone refusé : émission par le micro du poste."
+                   else if (sent + lost > 0) "Voix : $sent blocs envoyés, $lost perdus"
+                   else "Voix : aucun bloc (micro du téléphone muet)"
+        }
+        bridge.transmit(down && mic)
+        model.messages.ptt(down, audio, mic)
+        while (down || audio) { delay(if (down) 400 else 1500); model.messages.ptt(down, audio, mic) }
+    }
+    Row(Modifier.widthIn(max = 380.dp).fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        OutlinedButton(onClick = {
+            if (audio) { bridge.stop(); audio = false; note = "" }
+            else {
+                note = bridge.start() ?: ""; audio = bridge.running
+            }
+        }) { Text(if (audio) "Son : oui" else "Son : non", fontSize = 13.sp) }
+        Box(Modifier.weight(1f).height(64.dp).clip(RoundedCornerShape(10.dp))
+            .background(if (!enabled) ScrLine else if (down) ScrRed else Color(0xFF7A1F1F))
+            .pointerInput(enabled) {
+                // un appui passe en émission, le suivant revient en réception
+                if (enabled) detectTapGestures(onTap = { down = !down })
+            }, contentAlignment = Alignment.Center) {
+            Text(if (down) "ÉMISSION — appui : fin" else "PTT", color = Color.White, fontSize = 20.sp, fontWeight = FontWeight.Bold)
+        }
+    }
+    if (note.isNotEmpty()) Text(note, color = ScrAmber, fontSize = 12.sp)
+}
+
 @Composable
 fun RadioScreen(model: MainViewModel) {
     val ui by model.messages.state.collectAsStateWithLifecycle()
@@ -137,7 +221,8 @@ fun RadioScreen(model: MainViewModel) {
 
     // le RM-08 décrit son écran ; sinon un seul VFO, tiré de l'état du poste
     val hasPanel = connected && ui.panel.vfo.size == 3 && now - ui.panel.at < 4_000
-    val panel: RadioPanel = if (hasPanel) ui.panel else RadioPanel(
+    // le RM-08 n'a que deux VFO : le troisième emplacement de la trame reste vide
+    val panel: RadioPanel = if (hasPanel) ui.panel.copy(vfo = ui.panel.vfo.take(st.vfoCount)) else RadioPanel(
         active = 0, status = 1, rssi = st.rssi,
         vfo = listOf(PanelVfo(rxHz = st.freqHz,
             mode = when { st.rxMode == 0xFF -> 3; st.modulation == 2 -> 1; st.modulation == 1 -> 2; else -> 0 },
@@ -168,7 +253,7 @@ fun RadioScreen(model: MainViewModel) {
                 }
                 Text(txt, color = col, fontSize = 14.sp, fontWeight = FontWeight.Bold)
                 Spacer(Modifier.weight(1f))
-                if (hasPanel) Text("%.1fV  %d%%".format(panel.vbat / 1000.0, panel.charge),
+                if (hasPanel && st.hasVbat) Text("%.1fV  %d%%".format(panel.vbat / 1000.0, panel.charge),
                     color = Color.White, fontSize = 13.sp, fontFamily = FontFamily.Monospace)
             }
             Spacer(Modifier.height(4.dp))
@@ -258,13 +343,17 @@ fun RadioScreen(model: MainViewModel) {
             }
             Spacer(Modifier.height(6.dp))
         }
+        if (st.model == 4) {
+            PttTile(model, connected && fresh && !inDecoder)
+            Spacer(Modifier.height(8.dp))
+        }
         Text(when {
             !connected -> "Connectez la liaison (bouton en haut)."
             hasPanel -> "Appui sur un VFO : le mettre en service. Sur sa fréquence : la changer. Sur son mode : le choisir."
             else -> "Appui sur la fréquence : la changer. Sur le mode : le choisir."
         }, color = ScrLabel, fontSize = 12.sp)
         // RM-08 : le patch SSB du récepteur HF
-        if (st.at != 0L && st.model == 2) {
+        if (st.isRm08) {
             Spacer(Modifier.height(14.dp))
             SsbCard(model, connected, st.ssb)
         }

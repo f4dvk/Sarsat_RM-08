@@ -376,6 +376,58 @@ static inline const char *rm08_rssiBandName(uint8_t band)
     return n[(band < RM08_RSSI_BANDS) ? band : 0];
 }
 
+/*
+ * RM-08: frequency step of 26-30 MHz, its own one (user, 2026-12-18: "un
+ * reglage different pour le step... eviter de changer entre les passages de
+ * 26 a 30 et VHF/UHF"): index in freq_steps[] + 1, 0 = 10 kHz. Kept in
+ * dmr_rxts, a DMR byte (no DMR on this radio, no menu writes it).
+ */
+#define RM08_CB_STEP_DEF 3          /* 10 kHz */
+static inline uint8_t rm08_cbStep(const settings_t *s)
+{
+    uint8_t v = s->dmr_rxts;
+    return ((v == 0) || (v > 10)) ? (uint8_t) RM08_CB_STEP_DEF : (uint8_t) (v - 1);
+}
+
+static inline void rm08_cbStepSet(settings_t *s, uint8_t idx)
+{
+    s->dmr_rxts = (uint8_t) (((idx < 10) ? idx : RM08_CB_STEP_DEF) + 1);
+}
+
+/* Bluetooth of the RM-08, in bytes of the DMR never used here: mode (0 a
+ * phone comes to the radio, 1 the radio goes to a headset and to a BLE key,
+ * 2 the radio goes to a headset and the application still comes by BLE),
+ * gains of the audio link (stored + 1, 0 = default), speaker kept on with
+ * the audio link up (dmr_tg[0] = 1) */
+#define RM08_BT_MIC_DEF 3
+#define RM08_BT_VOL_DEF 3
+static inline uint8_t rm08_btMode(const settings_t *s) { return (s->dmr_cc <= 2) ? s->dmr_cc : 0; }
+static inline bool rm08_btSpk(const settings_t *s) { return s->dmr_tg[0] == 1; }
+static inline uint8_t rm08_btMic(const settings_t *s)
+{
+    return ((s->dmr_ts >= 1) && (s->dmr_ts <= 6)) ? (uint8_t) (s->dmr_ts - 1) : RM08_BT_MIC_DEF;
+}
+static inline uint8_t rm08_btVol(const settings_t *s)
+{
+    return ((s->dmr_mode >= 1) && (s->dmr_mode <= 5)) ? (uint8_t) (s->dmr_mode - 1) : RM08_BT_VOL_DEF;
+}
+
+/*
+ * RM-08: AGC of the microphone input of the BK4829 in voice TX (Audio ->
+ * MicAGC, user 2026-12-18): 1 = on, as V0.15 (register 0x19 0x1041, "Mic"
+ * acting little), 0 = off (0x9041, "Mic" acting fully), the default. Kept in
+ * dmr_call, a DMR byte (no DMR on this radio, no menu writes it).
+ */
+static inline bool rm08_micAgc(const settings_t *s)
+{
+    return s->dmr_call == 1;
+}
+
+static inline void rm08_micAgcSet(settings_t *s, bool on)
+{
+    s->dmr_call = on ? 1 : 0;
+}
+
 /* index in fmtx._spare of the bands 0, 1, 3, 4, 6 */
 static inline int8_t rm08_rssiSpare(uint8_t band)
 {

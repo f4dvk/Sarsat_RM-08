@@ -185,7 +185,7 @@ private fun Header(model: MainViewModel, s: fr.f4dvk.rd55sstv.sat.SatUi,
                 OutlinedButton(onClick = model::cancelSatellites, modifier = Modifier.weight(1f)) { Text("Annuler") }
             } else {
                 Button(onClick = { model.dismissSatellites(); model.sendSatellites() },
-                    enabled = s.selected > 0 && connected && st.model == 2 && st.sats >= 0,
+                    enabled = s.selected > 0 && connected && st.isRm08 && st.sats >= 0,
                     modifier = Modifier.weight(1f)) { Text("Envoyer (${s.selected})") }
             }
         }

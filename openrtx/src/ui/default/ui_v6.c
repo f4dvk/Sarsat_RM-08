@@ -40,6 +40,9 @@
 #include "drivers/SSTV/sstv_image_RD55.h"
 #include "drivers/BT/bt_RD55.h"
 #include "drivers/BT/btlink_RD55.h"
+#ifdef PLATFORM_RM08
+#include "drivers/BT/bt_RM08.h"
+#endif
 #endif
 #include "protocols/DECODERS/aprs_tx.h"
 #include "protocols/DECODERS/aprs_digi.h"
@@ -89,14 +92,47 @@ static freq_t clampToBands(freq_t f)
     return f;
 }
 
-static freq_t roundToStep(freq_t f)
+/*
+ * The step, for the arrows and the knob only (user, 2026-12-18: "lors de la
+ * saisie manuelle, ne pas tenir compte du pas step. Le step sert uniquement
+ * au rotateur"): a typed frequency stays as typed. 26-30 MHz have their own
+ * step on the RM-08 (settings.h rm08_cbStep), the VFO one is kept for the
+ * other bands.
+ */
+#ifdef PLATFORM_RM08
+static inline bool cbBand(freq_t f)
 {
-    uint32_t st = freq_steps[state.step_index];
+    return (f >= 26000000u) && (f <= 30000000u);
+}
+#endif
+
+uint8_t v6_stepIdx(const state_t *s)
+{
+#ifdef PLATFORM_RM08
+    if(cbBand(s->channel.rx_frequency)) return rm08_cbStep(&s->settings);
+#endif
+    return (s->step_index < n_freq_steps) ? s->step_index : 4;
+}
+
+/*
+ * One step up (dir > 0) or down from f, onto the step's grid ("remettre sur
+ * les valeurs normalisees lors de l'utilisation"): a frequency off the grid
+ * goes first to the nearest grid value that way. The grid is the multiples
+ * of the step, but 10 kHz on 26-28 MHz is the CB one, 26.965, 26.975 ...
+ * (5 kHz over the multiples).
+ */
+freq_t v6_stepMove(freq_t f, int dir)
+{
+    uint32_t st  = freq_steps[v6_stepIdx(&state)];
+    uint32_t off = 0;
     if(st == 0) return f;
-    freq_t r = ((f + st / 2) / st) * st;
-    /* rounding up may cross a band edge: step back inside */
-    if(!_ui_freqValid(r) && _ui_freqValid(r - st)) r -= st;
-    return r;
+    if((st == 10000u) && (f >= 26000000u) && (f < 28000000u)) off = 5000u;
+    if(f < off) return f;
+    uint32_t q = (f - off) / st;
+    uint32_t r = (f - off) % st;
+    if(dir > 0) return (freq_t) ((q + 1u) * st + off);
+    if(r != 0)  return (freq_t) (q * st + off);
+    return (q > 0) ? (freq_t) ((q - 1u) * st + off) : f;
 }
 
 /* The menu edits the VFO (offset kept in the settings, v6 style) unless it
@@ -176,8 +212,8 @@ static void inputApply(ui_state_t *ui, bool *sync_rtx)
     for(uint8_t i = 0; i < V6_DIGITS; i++)
         khz = khz * 10 + ((i < ui->v6_ndigits) ? ui->v6_digits[i] : 0);
 
+    /* as typed, not rounded to the step (the step is the knob's) */
     freq_t f = clampToBands((freq_t) khz * 1000u);
-    f = clampToBands(roundToStep(f));
     state.channel.rx_frequency = f;
     v6_updateVfoTx();
     *sync_rtx = true;
@@ -300,6 +336,12 @@ enum v6Item
     V_M_HF,                                       /* RM-08: HF receiver, the SI4732 (ui_hf.c) */
     V_M_SAT,                                      /* RM-08: the satellites (ui_sat.c) */
     V_DUALW,                                      /* RM-08: the other VFOs watched or not */
+    V_MICAGC,                                     /* RM-08: AGC of the microphone, voice TX */
+    V_M_BT,                                       /* RM-08: the Bluetooth sub-menu */
+    V_BTMODE,                                     /* RM-08: a phone comes to the radio / the radio goes to a headset */
+    V_BTSRCH, V_BTDEV, V_BTFORGET,                /* RM-08: headsets around, the one to connect, pairings cleared */
+    V_BTMIC, V_BTVOL,                             /* RM-08: gains of the Bluetooth audio link */
+    V_BTSPK,                                      /* RM-08: speaker kept on with the audio link up */
 };
 
 /* TX power trim (Service -> PwrL / PwrM / PwrH): the band is the one of the
@@ -308,6 +350,20 @@ static bool isPwrItem(uint8_t id)
 {
     return (id >= V_PWRL) && (id <= V_PWRH);
 }
+#ifdef PLATFORM_RM08
+/* 26-30 MHz: levels set in the firmware (radio_RM08.c LOWTX_); Service ->
+ * PwrL / PwrM / PwrH move them for this session only, carrier on the air, to
+ * check them on a wattmeter (2 counts a step, the APC shown): not saved, the
+ * VHF trims untouched */
+int8_t ui_lowTrim[3] = { 0, 0, 0 };
+
+static bool pwrLowTx(void)
+{
+    freq_t f = state.channel.tx_frequency;
+    return (f >= 26000000) && (f <= 30000000);
+}
+#endif
+
 static uint8_t pwrSlot(uint8_t id)
 {
     return (uint8_t) (((state.channel.tx_frequency < 300000000) ? 0 : 3) + (id - V_PWRL));
@@ -419,7 +475,11 @@ static const v6item_t catAudio[]   =
 #ifndef PLATFORM_RM08
     {"Gain RX", V_GAINRX},       /* RM-08: no RX gain setting (the knob; 0x48 fixed) */
 #endif
-    {"Mic", V_MICG}, {"Voice", V_VOICE},
+    {"Mic", V_MICG},
+#ifdef PLATFORM_RM08
+    {"MicAGC", V_MICAGC},
+#endif
+    {"Voice", V_VOICE},
     {"Gain dec", V_DECGAIN},
 #ifndef PLATFORM_RM08
     {"DAC test", V_DACTEST},      /* RM-08: nothing reads it (audio_MDx.cpp only) */
@@ -429,7 +489,11 @@ static const v6item_t catAudio[]   =
 static const v6item_t catDisplay[] =
 {
     /* no BLMax any more: the dimming put a 1 kHz buzz in the audio */
+#ifdef PLATFORM_RM08
+    {"BLTime", V_BLTIME},             /* no voltage shown: no BatTxt */
+#else
     {"BLTime", V_BLTIME}, {"BatTxt", V_BATTXT},
+#endif
     {"Spectre", V_AFSPEC}, {"BootNm", V_BOOTNM},
     {"Fuseau", V_UTCOFS},
 };
@@ -498,18 +562,32 @@ static const v6item_t catService[] =
 #ifdef PLATFORM_RD55
     {"GainAM", V_AMGAIN},             /* AM audio level, channels and ACARS (FD6818 0x48) */
 #endif
-    {"BatCal", V_BATCAL}, {"Marg H", V_MARGX}, {"Marg V", V_MARGY},
+#ifndef PLATFORM_RM08
+    {"BatCal", V_BATCAL},             /* RM-08: no voltage shown */
+#endif
+    {"Marg H", V_MARGX}, {"Marg V", V_MARGY},
     {"F Lock", V_FLOCK}, {"SqlMes", V_SQLMES},
 #ifndef CONFIG_NO_DMR
     {"AMBE", V_AMBE},
 #endif
     {"Reset", V_RESET}, {"About", V_ABOUT},
-#ifdef PLATFORM_RD55
+#if defined(PLATFORM_RD55) && !defined(PLATFORM_RM08)   /* RM-08: a tile of its own on the grid */
     /* permanent Bluetooth link (pictures and APRS messages from the app) */
     {"BT", V_BT},
     {"BTprobe", V_BTPROBE},
 #endif
 };
+#ifdef PLATFORM_RM08
+/* Bluetooth (sub-menu of Service): the link of the application, the audio
+ * link with a phone or a headset */
+static const v6item_t catBt[] =
+{
+    {"BT", V_BT},         {"Mode", V_BTMODE},   {"Search", V_BTSRCH},
+    {"Devices", V_BTDEV},  {"Forget", V_BTFORGET},
+    {"BT mic", V_BTMIC},  {"BT vol", V_BTVOL},  {"Speaker", V_BTSPK},
+};
+static uint8_t btDevSel = 0;
+#endif
 
 #define NITEMS(a) ((uint8_t) (sizeof(a) / sizeof((a)[0])))
 
@@ -548,6 +626,7 @@ static color_t itemColor(uint8_t id)
         case V_KP2L:     return th_rgb(255,  80,  60);
         case V_GAINRX:   return th_rgb( 40, 255, 120);
         case V_MICG:     return th_rgb(255,  80,  60);
+        case V_MICAGC:   return th_rgb(255, 140,  60);
         case V_VOICE:    return th_rgb(255, 176,   0);
         case V_DECGAIN:  return th_rgb(255,  90, 200);
         case V_DACTEST:  return th_rgb(  0, 224, 255);
@@ -630,16 +709,26 @@ static const v6cat_t cats[] =
     {"Display",  catDisplay,  NITEMS(catDisplay)},
     {"Modes",    catModes,    NITEMS(catModes)},
     {"Service",  catService,  NITEMS(catService)},
+#ifdef PLATFORM_RM08
+    {"Bluetooth", catBt,      NITEMS(catBt)},         /* 7th tile of the grid, on its second page */
+#endif
     {"APRS",     catAprs,     NITEMS(catAprs)},       /* sub-menu of Modes */
 #ifdef PLATFORM_RD55
     {"SSTV",     catSstv,     NITEMS(catSstv)},       /* sub-menu of Modes */
 #endif
 };
 #define NALL     NITEMS(cats)
-#define NCATS    6                 /* categories of the grid */
 #define CAT_MODES 4
+#ifdef PLATFORM_RM08
+#define NCATS    7                 /* categories of the grid: six and Bluetooth */
+#define CAT_BT    6
+#define CAT_APRS  7
+#define CAT_SSTV  8
+#else
+#define NCATS    6                 /* categories of the grid */
 #define CAT_APRS  6
 #define CAT_SSTV  7                /* RD-55 only */
+#endif
 /* colour of a category, the sub-menus in the colour of their mode */
 static color_t catColor(uint8_t cat)
 {
@@ -672,6 +761,7 @@ static void itemIcon(uint8_t id, const uint32_t **a, const uint32_t **b)
                          *a = icon_sidekey_a;  *b = icon_sidekey_b;  break;
         case V_GAINRX:   *a = icon_gainrx_a;   *b = icon_gainrx_b;   break;
         case V_MICG:     *a = icon_mic_a;      *b = icon_mic_b;      break;
+        case V_MICAGC:   *a = icon_mic_a;      *b = icon_mic_b;      break;
         case V_VOICE:    *a = icon_voice_a;    *b = icon_voice_b;    break;
         case V_DACTEST:  *a = icon_dactest_a;  *b = icon_dactest_b;  break;
         case V_POTREG:   *a = icon_potreg_a;   *b = icon_potreg_b;   break;
@@ -752,7 +842,7 @@ static bool isAction(uint8_t id)
         case V_CHSAVE: case V_CHDEL: case V_CHAPRS: case V_SSTVIMG: case V_SSTVVIEW: case V_SSTVRX:
         case V_M_SARSAT: case V_M_APRS: case V_M_POCSAG: case V_APRSRX: case V_M_MARINE: case V_M_ACARS:
         case V_M_SONDE: case V_M_SSTV: case V_M_ISM: case V_M_DMR: case V_HISTO: case V_M_HF:
-        case V_M_SAT:
+        case V_M_SAT: case V_M_BT: case V_BTSRCH: case V_BTFORGET: case V_BTDEV:
             return true;
         default:
             return false;
@@ -802,7 +892,7 @@ static int32_t itemGet(uint8_t id)
         case V_KMOL: case V_KF2S: case V_KF2L:
         case V_KP1S: case V_KP1L: case V_KP2S: case V_KP2L:
             return ui_keyFn((uint8_t) (id - V_KF1S));
-        case V_STEP:   return state.step_index;
+        case V_STEP:   return v6_stepIdx(&state);   /* 26-30 MHz: their own */
         case V_POWER:  return (state.channel.power >= 4000) ? 2 :
                               (state.channel.power >= 2000) ? 1 : 0;
         case V_RXCTCS: return (fm->rxToneEn && !fm->rxDcs) ? fm->rxTone + 1 : 0;
@@ -824,6 +914,14 @@ static int32_t itemGet(uint8_t id)
         case V_SQL:    return state.settings.sqlLevel;
         case V_GAINRX: return 15 - ((state.settings.audio_atten > 15) ? 15 : state.settings.audio_atten);
         case V_MICG:   return state.settings.mic_gain;
+#ifdef PLATFORM_RM08
+        case V_MICAGC: return rm08_micAgc(&state.settings) ? 1 : 0;
+        case V_BTMODE: return rm08_btMode(&state.settings);
+        case V_BTMIC:  return rm08_btMic(&state.settings);
+        case V_BTVOL:  return rm08_btVol(&state.settings);
+        case V_BTSPK:  return rm08_btSpk(&state.settings) ? 1 : 0;
+        case V_BTDEV:  return (btDevSel < rm08bt_devCount()) ? btDevSel : 0;
+#endif
         case V_VOICE:  return state.settings.vpLevel;
         case V_DACTEST:return state.settings.dac_test;
         case V_BLMAX:  return state.settings.brightness;
@@ -894,7 +992,11 @@ static int32_t itemGet(uint8_t id)
 #endif
         case V_TONEHZ: return state.settings.tone_trim;
         case V_AMGAIN: return am_boost(&state.settings);
-        case V_PWRL: case V_PWRM: case V_PWRH: return state.settings.pwr_trim[pwrSlot(id)];
+        case V_PWRL: case V_PWRM: case V_PWRH:
+#ifdef PLATFORM_RM08
+            if(pwrLowTx()) return ui_lowTrim[id - V_PWRL];
+#endif
+            return state.settings.pwr_trim[pwrSlot(id)];
         case V_APLAT: case V_APLON:
         {
             int32_t la, lo;
@@ -927,6 +1029,14 @@ static void itemSet(uint8_t id, int32_t v, bool *sync_rtx)
             ui_setKeyFn((uint8_t) (id - V_KF1S), (uint8_t) v);
             break;
         case V_STEP:
+#ifdef PLATFORM_RM08
+            /* 26-30 MHz: their own step, the VFO one left as it is */
+            if(cbBand(state.channel.rx_frequency))
+            {
+                rm08_cbStepSet(&state.settings, (uint8_t) v);
+                break;
+            }
+#endif
             state.step_index        = (uint8_t) v;
             state.settings.vfo_step = (uint8_t) v;
             break;
@@ -1007,6 +1117,20 @@ static void itemSet(uint8_t id, int32_t v, bool *sync_rtx)
             state.settings.mic_gain = (int8_t) v;
             *sync_rtx = true;
             break;
+#ifdef PLATFORM_RM08
+        case V_MICAGC:
+        {
+            /* "Mic" kept inside the range of the new state */
+            void radio_rm08MicRange(bool agc, int8_t *mlo, int8_t *mhi);
+            int8_t mlo, mhi;
+            rm08_micAgcSet(&state.settings, v != 0);
+            radio_rm08MicRange(v != 0, &mlo, &mhi);
+            if(state.settings.mic_gain < mlo) state.settings.mic_gain = mlo;
+            if(state.settings.mic_gain > mhi) state.settings.mic_gain = mhi;
+            *sync_rtx = true;
+            break;
+        }
+#endif
         case V_VOICE:
             state.settings.vpLevel = (uint8_t) v;
             break;
@@ -1177,6 +1301,14 @@ static void itemSet(uint8_t id, int32_t v, bool *sync_rtx)
             aprsmsg_setDir((uint16_t) v);
             break;
         case V_PWRL: case V_PWRM: case V_PWRH:
+#ifdef PLATFORM_RM08
+            if(pwrLowTx())
+            {
+                ui_lowTrim[id - V_PWRL] = (int8_t) v;   /* the VHF trims stay as they are */
+                *sync_rtx = true;
+                break;
+            }
+#endif
             state.settings.pwr_trim[pwrSlot(id)] = (int8_t) v;
             *sync_rtx = true;
             break;
@@ -1207,6 +1339,15 @@ static void itemSet(uint8_t id, int32_t v, bool *sync_rtx)
         case V_DUALW:
             state.settings.dw_off = v ? 0 : 1;
             *sync_rtx = true;
+            break;
+        case V_BTMODE: state.settings.dmr_cc   = (uint8_t) (((v >= 0) && (v <= 2)) ? v : 0); break;
+        case V_BTSPK:  state.settings.dmr_tg[0] = v ? 1 : 0; break;
+        case V_BTMIC:  state.settings.dmr_ts   = (uint8_t) (((v >= 0) && (v <= 5)) ? v + 1 : 0); break;
+        case V_BTVOL:  state.settings.dmr_mode = (uint8_t) (((v >= 0) && (v <= 4)) ? v + 1 : 0); break;
+        case V_BTDEV:
+            /* validated: this headset is the one to connect */
+            btDevSel = (uint8_t) ((v >= 0) ? v : 0);
+            rm08bt_connect(btDevSel);
             break;
 #endif
         case V_SSTVBAND:
@@ -1275,8 +1416,18 @@ static void itemRange(uint8_t id, int32_t *lo, int32_t *hi, int32_t *step, bool 
                        *hi = KF_COUNT - 1; break;
         case V_GAINRX: *hi = 15; *wrap = false; break;
 #if defined(PLATFORM_RM08)
-        /* BK4829 register 0x7D: the stock value is the top of the register */
-        case V_MICG:   *lo = -15; *hi = 0; *step = 1; *wrap = false; break;
+        /* BK4829 register 0x7D, half a dB a count: 0 dB 9.5 dB under the
+         * factory value (4 of 31 on the user's radio), AGC off; the range is
+         * the room of the register around it (radio_RM08.c, -2 to +13 dB) */
+        case V_MICG:
+        {
+            void radio_rm08MicRange(bool agc, int8_t *mlo, int8_t *mhi);
+            int8_t mlo, mhi;
+            radio_rm08MicRange(rm08_micAgc(&state.settings), &mlo, &mhi);
+            *lo = mlo; *hi = mhi; *step = 1; *wrap = false;
+            break;
+        }
+        case V_MICAGC: *hi = 1; break;
 #elif defined(PLATFORM_RD55)
         /* FD6818 register 0x7D: 0.5 dB steps around the factory value (27 of 31) */
         case V_MICG:   *lo = -13; *hi = 2; *step = 1; *wrap = false; break;
@@ -1326,6 +1477,11 @@ static void itemRange(uint8_t id, int32_t *lo, int32_t *hi, int32_t *step, bool 
 #ifdef PLATFORM_RM08
         case V_APRSVFO: *hi = 2; break;    /* RM-08: A, B */
         case V_DUALW:   *hi = 1; break;
+        case V_BTMODE:  *hi = 2; break;
+        case V_BTSPK:   *hi = 1; break;
+        case V_BTMIC:   *hi = 5; break;
+        case V_BTVOL:   *hi = 4; break;
+        case V_BTDEV:   *hi = (rm08bt_devCount() > 0) ? (int32_t) (rm08bt_devCount() - 1) : 0; break;
 #endif
         case V_SSTVBAND: *hi = 1; break;
 #endif
@@ -1393,13 +1549,18 @@ static void itemFormat(uint8_t id, int32_t v, char *buf, size_t len)
             break;
         }
         case V_POWER:
-            /* powers of the mobile measured into 50 ohms (2026-12-14, the
-             * factory calibration): 145.5 MHz 7.7 / 17 / 22.4 W, 435 MHz
-             * 3.7 / 14.5 / 15.5 W -- Radtel gives 25 / 10 / 5 W */
-            if(state.channel.tx_frequency < 300000000)
-                snprintf(buf, len, "%s", (v == 2) ? "H 22W" : (v == 1) ? "M 17W" : "L 8W");
+            /* powers of the mobile into 50 ohms (user, 2026-12-18): VHF 25 /
+             * 10 / 5 W, UHF 22 / 10 / 5 W (radio_RM08.c txApc) */
+#ifdef PLATFORM_RM08
+            /* 26-30 MHz (27 MHz output): set in the firmware, user 2026-12-18 */
+            if(pwrLowTx())
+                snprintf(buf, len, "%s", (v == 2) ? "H 7W" : (v == 1) ? "M 2.5W" : "L 1W");
             else
-                snprintf(buf, len, "%s", (v == 2) ? "H 16W" : (v == 1) ? "M 15W" : "L 4W");
+#endif
+            if(state.channel.tx_frequency < 300000000)
+                snprintf(buf, len, "%s", (v == 2) ? "H 25W" : (v == 1) ? "M 10W" : "L 5W");
+            else
+                snprintf(buf, len, "%s", (v == 2) ? "H 22W" : (v == 1) ? "M 10W" : "L 5W");
             break;
         case V_RXCTCS: case V_TXCTCS:
             if(v == 0) snprintf(buf, len, "OFF");
@@ -1462,6 +1623,9 @@ static void itemFormat(uint8_t id, int32_t v, char *buf, size_t len)
             break;
         }
         case V_AFSPEC:
+#ifdef PLATFORM_RM08
+        case V_MICAGC:
+#endif
             snprintf(buf, len, "%s", v ? "ON" : "OFF");
             break;
         case V_FRCALI:
@@ -1632,6 +1796,15 @@ static void itemFormat(uint8_t id, int32_t v, char *buf, size_t len)
         case V_DUALW:
             snprintf(buf, len, "%s", v ? "ON" : "OFF");
             break;
+        case V_BTMODE:
+            snprintf(buf, len, "%s", (v == 2) ? "Dual" : (v ? "Headset" : "Phone"));
+            break;
+        case V_BTSPK:
+            snprintf(buf, len, "%s", v ? "ON" : "OFF");
+            break;
+        case V_BTMIC: case V_BTVOL:
+            snprintf(buf, len, "%ld", (long) (v + 1));
+            break;
 #endif
         case V_BTPROBE:
             if((v <= 0) || (v > 5)) snprintf(buf, len, "OFF");
@@ -1718,6 +1891,12 @@ static void itemFormat(uint8_t id, int32_t v, char *buf, size_t len)
         case V_HISTO:    snprintf(buf, len, "%u trames", (unsigned) declog_histCount()); break;
         case V_M_SARSAT: snprintf(buf, len, "406"); break;
         case V_M_APRS:   snprintf(buf, len, "RX / TX"); break;
+#ifdef PLATFORM_RM08
+        case V_M_BT:     snprintf(buf, len, "%s", state.settings.bt_enabled ? "ON" : "OFF"); break;
+        case V_BTSRCH:   snprintf(buf, len, "%u found", (unsigned) rm08bt_devCount()); break;
+        case V_BTDEV:    snprintf(buf, len, "%u known", (unsigned) rm08bt_listCount()); break;
+        case V_BTFORGET: snprintf(buf, len, "pairings"); break;
+#endif
         case V_APRSRX:   snprintf(buf, len, "144.800"); break;
         case V_M_POCSAG: snprintf(buf, len, "VFO"); break;
         case V_M_SONDE:  snprintf(buf, len, "400-406"); break;
@@ -1972,6 +2151,25 @@ static void itemAction(ui_state_t *ui, uint8_t id, bool *sync_rtx)
             ui->v6_item = 0;
             break;
         case V_APRSRX:   _ui_openMode(DEC_APRS,   sync_rtx); break;
+#ifdef PLATFORM_RM08
+        case V_M_BT:
+            ui->v6_cat  = CAT_BT;
+            ui->v6_item = 0;
+            break;
+        /* Search and Devices open the same list: the known headsets, then
+         * the ones found, as they come (user, 2026-12-18) */
+        case V_BTSRCH:
+            btDevSel = 0;
+            rm08bt_search();
+            ui->menu_selected = 0;
+            state.ui_screen = MENU_CONTACTS;
+            break;
+        case V_BTDEV:
+            ui->menu_selected = 0;
+            state.ui_screen = MENU_CONTACTS;
+            break;
+        case V_BTFORGET: rm08bt_forget(); break;
+#endif
         case V_M_POCSAG: _ui_openMode(DEC_POCSAG, sync_rtx); break;
         case V_M_SONDE:  _ui_openMode(DEC_SONDE,  sync_rtx); break;
 #ifdef PLATFORM_RD55
@@ -2259,6 +2457,7 @@ void v6_menuKey(ui_state_t *ui, kbd_msg_t msg, bool *sync_rtx)
             ui->v6_cat  = CAT_MODES;
             ui->v6_item = 4;                /* the SSTV tile */
         }
+
         else
             ui->v6_level = 0;
     }
@@ -2446,19 +2645,22 @@ void v6_menuDraw(ui_state_t *ui)
     if(ui->v6_level == 0)
     {
         /* icon grid of the categories */
-        static const uint32_t *const ia[NCATS] = { icon_channels_a, icon_radio_a, icon_audio_a,
-                                                   icon_display_a, icon_modes_a, icon_service_a };
-        static const uint32_t *const ib[NCATS] = { icon_channels_b, icon_radio_b, icon_audio_b,
-                                                   icon_display_b, icon_modes_b, icon_service_b };
+        static const uint32_t *const ia[] = { icon_channels_a, icon_radio_a, icon_audio_a,
+                                              icon_display_a, icon_modes_a, icon_service_a, icon_bt_a };
+        static const uint32_t *const ib[] = { icon_channels_b, icon_radio_b, icon_audio_b,
+                                              icon_display_b, icon_modes_b, icon_service_b, icon_bt_b };
         th_setColor(th_catColor(ui->v6_cat));
         #ifdef PLATFORM_RM08
         rm08_fbMode = 1;               /* tiles, short hint */
         #endif
         th_statusBar("MENU", false);
-        for(uint8_t c = 0; c < NCATS; c++)
-            th_iconCellC(c, c == ui->v6_cat, ia[c], ib[c], cats[c].name, th_catColor(c));
+        /* six tiles a page: the seventh (RM-08, Bluetooth) on a second one */
+        uint8_t first = (uint8_t) ((ui->v6_cat / 6) * 6);
+        for(uint8_t c = first; (c < NCATS) && (c < first + 6); c++)
+            th_iconCellC((uint8_t) (c - first), c == ui->v6_cat, ia[c], ib[c], cats[c].name, th_catColor(c));
         snprintf(pos, sizeof(pos), "%u items", cats[ui->v6_cat].n);
-        th_hint(pos, "^v 1-6  MENU");
+        th_hint(pos, (NCATS > 6) ? "^v 1-7  MENU" : "^v 1-6  MENU");
+        if(NCATS > 6) th_pageDots(ui->v6_cat / 6, (NCATS + 5) / 6);
         return;
     }
 
@@ -2583,8 +2785,15 @@ void v6_menuDraw(ui_state_t *ui)
         snprintf(pos, sizeof(pos), cur ? "TX 144-146 430-440" : "TX on all bands");
     else if(sid == V_APRSFM)
         snprintf(pos, sizeof(pos), cur ? "APRS decoded 144-148" : "APRS only in its mode");
+#ifdef PLATFORM_RM08
+    else if(sid == V_MICG)
+        snprintf(pos, sizeof(pos), rm08_micAgc(&state.settings) ? "TX mic gain, AGC on" : "TX mic gain, AGC off");
+    else if(sid == V_MICAGC)
+        snprintf(pos, sizeof(pos), cur ? "mic AGC on: stock sound" : "mic AGC off: Mic acts");
+#else
     else if(sid == V_MICG)
         snprintf(pos, sizeof(pos), "TX mic gain, 0 = TYT level");
+#endif
     else if((sid == V_MARGX) || (sid == V_MARGY))
         snprintf(pos, sizeof(pos), "%d px blank %s", (int) (cur & 0x07),
                  (sid == V_MARGX) ? "left + right" : "top + bottom");
@@ -2637,6 +2846,32 @@ void v6_menuDraw(ui_state_t *ui)
         snprintf(pos, sizeof(pos), "MENU: show the picture");
     else if(sid == V_SSTVBAND)
         snprintf(pos, sizeof(pos), cur ? "callsign band on top" : "picture without the band");
+#ifdef PLATFORM_RM08
+    else if((sid == V_M_BT) || (sid == V_BT) || (sid == V_BTSRCH) || (sid == V_BTFORGET))
+    {
+        /* what the module says: audio link, version, its last line */
+        const char *ver, *last; uint8_t fail;
+        rm08bt_info(&ver, &last, &fail);
+        if(!rd55bt_on()) snprintf(pos, sizeof(pos), "Bluetooth off");
+        else if((sid == V_BTSRCH) && rm08bt_scanning()) snprintf(pos, sizeof(pos), "searching, %u found", (unsigned) rm08bt_devCount());
+        else if(rm08bt_audio()) snprintf(pos, sizeof(pos), "audio link up%s", rm08bt_keyLink() ? ", key" : "");
+        else if(last[0] != '\0') snprintf(pos, sizeof(pos), "%.22s e%u", last, (unsigned) fail);
+        else snprintf(pos, sizeof(pos), "no answer yet e%u %.10s", (unsigned) fail, ver);
+    }
+    else if(sid == V_BTMODE)
+        snprintf(pos, sizeof(pos), "%s", (cur == 2) ? "headset + application" : (cur ? "headset + BLE key" : "phone: data + audio"));
+    else if(sid == V_BTSPK)
+        snprintf(pos, sizeof(pos), cur ? "speaker on with BT audio" : "speaker off with BT audio");
+    else if(sid == V_BTDEV)
+    {
+        const rm08bt_dev_t *d = rm08bt_dev((uint8_t) (ui->v6_edit ? ui->v6_val : cur));
+        if(d == NULL) snprintf(pos, sizeof(pos), "Search first");
+        else snprintf(pos, sizeof(pos), "%s %.12s", d->mac, d->name);
+    }
+    else if((sid == V_BTMIC) || (sid == V_BTVOL))
+        snprintf(pos, sizeof(pos), (sid == V_BTMIC) ? "headset mic level %ld/6" : "headset volume %ld/5",
+                 (long) ((ui->v6_edit ? ui->v6_val : cur) + 1));
+#endif
     else if(sid == V_BT)
     {
         uint32_t done = 0, all = 0;
@@ -2682,7 +2917,12 @@ void v6_menuDraw(ui_state_t *ui)
             snprintf(pos, sizeof(pos), "^v mode  MENU: send %us", sstvtx_seconds((uint8_t) ui->v6_val));
         else if((k == SSTVSEND_SENT) && (sstvsend_late() != 0))
             /* audio blocks made too late and dropped: lines torn in the picture */
+#ifdef PLATFORM_RM08
+            /* tones played late or the queue found empty (Tone1, radio_RM08.c) */
+            snprintf(pos, sizeof(pos), "sent, %u late tones", sstvsend_late());
+#else
             snprintf(pos, sizeof(pos), "sent, %u late blocks", sstvsend_late());
+#endif
         else snprintf(pos, sizeof(pos), "%s", st[(k < 6) ? k : 0]);
     }
 #endif
@@ -2721,12 +2961,19 @@ void v6_menuDraw(ui_state_t *ui)
 #endif
     else if(isPwrItem(sid))
     {
-        static const char *const pwV[3] = {"8W", "17W", "22W"};
-        static const char *const pwU[3] = {"4W", "15W", "16W"};
-        const char *const *pw = (state.channel.tx_frequency < 300000000) ? pwV : pwU;
-        const char *b = (state.channel.tx_frequency < 300000000) ? "VHF" : "UHF";
+        static const char *const pwV[3] = {"5W", "10W", "25W"};
+        static const char *const pwU[3] = {"5W", "10W", "22W"};
+        static const char *const pwC[3] = {"1W", "2.5W", "7W"}; /* 26-30 MHz */
+        freq_t tf = state.channel.tx_frequency;
+        const char *const *pw = (tf < 100000000) ? pwC : (tf < 300000000) ? pwV : pwU;
+        const char *b = (tf < 100000000) ? "CB" : (tf < 300000000) ? "VHF" : "UHF";
         const char *w = pw[sid - V_PWRL];
         if(!ui->v6_edit)            snprintf(pos, sizeof(pos), "MENU: %s %s carrier", b, w);
+        else if(aprstx_calOn() && (tf < 100000000))
+        {
+            uint8_t radio_rm08TxApc(void);
+            snprintf(pos, sizeof(pos), "%s %s A%02X ON AIR ^v", b, w, (unsigned) radio_rm08TxApc());
+        }
         else if(aprstx_calOn())     snprintf(pos, sizeof(pos), "%s %s ON AIR  ^v trim", b, w);
         else                        snprintf(pos, sizeof(pos), "carrier off (60 s/no TX)");
     }
@@ -2738,10 +2985,10 @@ void v6_menuDraw(ui_state_t *ui)
         uint32_t pw = cps_rd55_aprsTxPower();
         if(cps_rd55_aprsTxFreq() < 300000000)
             snprintf(pos, sizeof(pos), "APRS TX power: %s",
-                     (pw >= 4000) ? "H 22W" : (pw >= 2000) ? "M 17W" : "L 8W");
+                     (pw >= 4000) ? "H 25W" : (pw >= 2000) ? "M 10W" : "L 5W");
         else
             snprintf(pos, sizeof(pos), "APRS TX power: %s",
-                     (pw >= 4000) ? "H 16W" : (pw >= 2000) ? "M 15W" : "L 4W");
+                     (pw >= 4000) ? "H 22W" : (pw >= 2000) ? "M 10W" : "L 5W");
     }
 #endif
     else if(sid == V_APDIGI)
@@ -2786,10 +3033,11 @@ void v6_menuDraw(ui_state_t *ui)
                     (sid == V_BATCAL) || (sid == V_SQLMES) || (sid == V_FLOCK) ||
                     (sid == V_APRSFM) || (sid == V_APRSBL) || (sid == V_AFSPEC) || (sid == V_DUALW) ||
                     (sid == V_BATTXT) || ((sid >= V_KF1S) && (sid <= V_KP2L)) ||
-                    (sid == V_MICG) || (sid == V_AMBE) || (sid == V_MARGX) || (sid == V_MARGY) ||
+                    (sid == V_MICG) || (sid == V_MICAGC) || (sid == V_AMBE) || (sid == V_MARGX) || (sid == V_MARGY) ||
                     (sid == V_APSEND) || (sid == V_APCALL) || (sid == V_APBCN) || (sid == V_APLVL) ||
                     (sid == V_APPATH) || (sid == V_M_APRS) || (sid == V_APRSRX) || (sid == V_APCAL) || isPwrItem(sid) ||
                     (sid == V_APDIGI) || (sid == V_APKISS) || (sid == V_SSTVTX) || (sid == V_SSTVIMG) || (sid == V_BTPROBE) || (sid == V_BT) || (sid == V_M_SSTV) ||
+                    ((sid >= V_M_BT) && (sid <= V_BTSPK)) ||
                     (sid == V_SSTVRX) || (sid == V_SSTVVIEW) || (sid == V_SSTVBAND) ||
                     (isPosItem(sid) && ui->v6_edit);
     #ifdef PLATFORM_RM08

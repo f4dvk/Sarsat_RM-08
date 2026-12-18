@@ -49,7 +49,9 @@ typedef struct
     uint8_t  txMcu;         /**< FM TX: modulation from the MCU instead of the microphone, set by OpMode_FM: 1 APRS AFSK / calibration, 2 the 1750 Hz key */
     uint8_t  aprsBeacon;    /**< FM: APRS beacon period, minutes (0 = off) */
     uint8_t  aprsLevel;     /**< FM: APRS TX audio level, 1..15 */
-    int8_t   pwrTrim[6];    /**< TX power trim, APC DAC steps: VHF L / M / H, UHF L / M / H */
+    int8_t   pwrTrim[9];    /**< TX power trim, APC DAC steps: VHF L / M / H, UHF L / M / H,
+                                 26-30 MHz L / M / H (RM-08: not saved, ui_lowTrim) */
+    uint8_t  micAgc;        /**< FM voice TX: AGC of the microphone input on (RM-08, Audio -> MicAGC) */
     uint8_t  aprsDigi;      /**< FM: APRS digipeater mode (protocols/DECODERS/aprs_digi.h), 0 = off */
     uint8_t  aprsKiss;      /**< FM: KISS TNC on the USB serial port */
     uint8_t  aprsTxOk;      /**< FM: an APRS frame may be sent on this channel (txDisable also covers the menus, where the PTT is off) */

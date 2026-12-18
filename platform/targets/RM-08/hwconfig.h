@@ -12,6 +12,7 @@
 #define HWCONFIG_H
 
 #include <at32f403a.h>
+#include <stdbool.h>
 #include "pinmap.h"
 
 #ifdef __cplusplus
@@ -66,8 +67,7 @@ enum AdcChannel
 /* First transmissions into a dummy load (user, 2026-12-14): the PTT held
  * only, 144-146 and 430-440 MHz only (5 s at most at first, the usual 3
  * minutes since, user 2026-12-14), the level and the APC
- * value shown on the transmit screen (VHF measured 2026-12-14: 7.7 / 17 /
- * 22.4 W, the labels of the screens). To be removed once measured. */
+ * value shown on the transmit screen (the powers: radio_RM08.c txApc). */
 #define RM08_TX_BENCH
 /* RM-08 bring-up: state of the receiver on the last line of the screen
  * (off since 14/12: the receive audio works) */
@@ -83,6 +83,9 @@ enum AdcChannel
  * transceivers. */
 #define RM08_BOOTLOG
 void rm08_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+
+/* supply over the ~12 V the divider of PA1 measures (platform.c) */
+bool rm08_vbatOver(void);
 
 #ifdef __cplusplus
 }

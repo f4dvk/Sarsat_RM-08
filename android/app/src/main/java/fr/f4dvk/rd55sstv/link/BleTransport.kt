@@ -329,7 +329,13 @@ class BleTransport(private val context: Context) : Transport {
         delay(1500)
     }
 
-    override suspend fun write(bytes: ByteArray) {
+    // une trame entière à la fois : plusieurs émetteurs (interrogation, alternat,
+    // voix) écrivent en même temps, leurs morceaux ne doivent pas se mêler
+    private val writing = kotlinx.coroutines.sync.Mutex()
+
+    override suspend fun write(bytes: ByteArray) = writing.lock().let { try { writeOne(bytes) } finally { writing.unlock() } }
+
+    private suspend fun writeOne(bytes: ByteArray) {
         val g = gatt ?: throw TransferException("Liaison Bluetooth fermée.")
         val c = char ?: throw TransferException("Liaison Bluetooth fermée.")
         var o = 0

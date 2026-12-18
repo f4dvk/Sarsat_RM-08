@@ -382,6 +382,10 @@ void v6_menuKey(ui_state_t *ui, kbd_msg_t msg, bool *sync_rtx);
 void v6_menuDraw(ui_state_t *ui);
 bool v6_sstvViewOn(void);
 void v6_updateVfoTx(void);
+/* the frequency step of the arrows and the knob, index in freq_steps[], and
+ * one step up (dir > 0) or down onto its grid (ui_v6.c) */
+uint8_t v6_stepIdx(const state_t *s);
+freq_t  v6_stepMove(freq_t f, int dir);
 void v6_drawSqlMes(ui_state_t *ui);
 void v6_drawAmbe(ui_state_t *ui);
 void v6_drawDmrRx(ui_state_t *ui);

@@ -313,7 +313,7 @@ static bool next(sstv_tx_t *t)
         if((p->kind == P_SCAN) || (p->kind == P_SCAN2))
         {
             t->scan  = COMP(t, ((p->kind == P_SCAN2) && odd) ? p->comp2 : p->comp);
-            t->scanQ = (p->ns != 0) ? (uint32_t) nsToQ(p->ns, t->rate) : t->pixQ;
+            t->scanQ = (p->ns != 0) ? nsToQ(p->ns, t->rate) : t->pixQ;
             t->px    = 0;
             return next(t);
         }
@@ -342,7 +342,7 @@ void sstvtx_begin(sstv_tx_t *t, uint8_t mode, uint32_t rate, int16_t amp,
     t->height  = modes[mode].height;
     t->inc1500 = (uint32_t) ((((uint64_t) 1500) << 32) / rate);
     t->incPix  = (uint32_t) ((((uint64_t) 800) << 36) / ((uint64_t) rate * 255u));
-    t->pixQ    = (uint32_t) nsToQ(modes[mode].pixNs, rate);
+    t->pixQ    = nsToQ(modes[mode].pixNs, rate);
     t->total   = (uint32_t) ((totalNs(mode) * rate) / 1000000000u);
     t->mute    = true;
 }
@@ -372,6 +372,21 @@ int sstvtx_fill(sstv_tx_t *t, int16_t *buf, int n)
     int done = i;
     for(; i < n; i++) buf[i] = 0;
     return done;
+}
+
+bool sstvtx_nextTone(sstv_tx_t *t, uint32_t *hzQ4, uint32_t *len)
+{
+    for(;;)
+    {
+        uint32_t from = t->segEnd;
+        if(!next(t)) return false;
+        if(t->segEnd <= from) continue;             /* under one sample */
+        *len  = t->segEnd - from;
+        *hzQ4 = t->mute ? 0u
+                        : (uint32_t) ((((uint64_t) t->inc * t->rate) + (1ull << 27)) >> 28);
+        t->n  = t->segEnd;
+        return true;
+    }
 }
 
 uint8_t sstvtx_percent(const sstv_tx_t *t)

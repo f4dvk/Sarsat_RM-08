@@ -1,34 +1,31 @@
 /*
  * SPDX-License-Identifier: GPL-3.0-or-later
  *
- * Bluetooth LE module of the Radtel RM-08 (from the RD-55 driver).
+ * Bluetooth module of the Radtel RM-08: Bluetooth audio and BLE in one part,
+ * driven by text commands on USART1 (PA9 / PA10, 115200 baud).
  *
- * What the module is, found on the radio on 2026-12-05 (probe from the PC,
- * BLE scans and the stock firmware of the family):
- *  - supply: PB9 high (stock: menu handler 0x0801F670 and the settings load
- *    0x08024496 set it after the USART is ready);
- *  - serial side: 9600 baud. The stock firmware sets the USART to 115200
- *    but switches to 9600 for the only thing it sends, its KISS frames
- *    (0x08016EEC);
- *  - BLE side: name "walkie-talkie", service FFE0, data FFE1 (write, notify),
- *    control FF31: the service and the characteristic of the RD-55 phone
- *    application. A transparent bridge, both ways, with no authentication;
- *  - its serial speed can be changed from the BLE side: 20 bytes written to
- *    FF31, 3F 3F 3F 3F <sel> and 15 values 0..98 (the "serial number" of the
- *    stock application; the module answers a key on FFE1). sel 0 = 9600,
- *    2 = 115200 (1: another speed). Kept across connections, back to 9600
- *    at power-on (a cut of 3 s; one of a few microseconds does not reset
- *    it). The application asks the radio first (BTL_SPEED), then the module.
- *
- * A wrong turn, kept here so that it is not taken again: with a phone left
- * near the radio, the module "stopped advertising a few seconds after
- * power-on and then sent A5 16 <counter> 00 <crc> seven times a second". It
- * was the phone application, connected on its own, sending its POLL frames
- * (btlink_RD55.h: A5 type seq len crc, type 0x16). The module itself sends
- * nothing and advertises as long as nobody is connected.
- *
- * The probe (Service -> BT probe) passes every byte of the module to the
- * console (programming cable, UART4) and back, inside the interrupts.
+ * What the stock firmware V0.15 does with it (read in its code, 2026-12-18):
+ *  - supply PB9 high, PA3 high, PC9 low, then a wait before the first command;
+ *  - commands "AT+<name>[=value]\r\n", one at a time, answered by a line "OK"
+ *    or "ER..."; the module also sends lines of its own, starting with '+';
+ *  - roles: BLE=SLAVE with BT=RECEIVER (a phone comes to the radio: the
+ *    "Bluetooth Data" mode of the stock menu), or BLE=MASTER with BT=EMITTER
+ *    (the radio goes to a headset and to a BLE key: "Bluetooth Audio");
+ *  - headset: PAIRCLR, SCANATCN=0, SCAN, then one line "+BTDEV:" per device
+ *    found (address at 8, 12 characters; name at 21), CONN=<address>, DISCN;
+ *  - lines "BT_CONN" / "BT_DISCN" (audio link), "BLEPTT_CONN" /
+ *    "BLEPTT_DISCN" (BLE key), "BLE_SLAVE" / "BLE_MASTER", "BT_RECEIVER" /
+ *    "BT_EMITTER", "SCAN_START" / "SCAN_STOP", after a prefix of 4
+ *    characters; "+VERSION:" answers GMR;
+ *  - with the audio link up: PE9 high and the speaker amplifier off (the
+ *    audio goes to the module), MICGAIN= and DACGAIN= sent; PC9 high while
+ *    the receiver is heard; PC8 low = the key of the headset (PC7: a second
+ *    key);
+ *  - what a BLE central writes comes out on the serial port as it is, and
+ *    back: the link of the application (btlink_RD55.h) rides on it.
+ * Not known before a first try on the radio: the name and the BLE service of
+ * the module, and whether a command is taken while a BLE central is
+ * connected. The last line received is kept for the menu (rm08bt_info).
  */
 
 #include "drivers/SSTV/sstv_image_RD55.h"
@@ -56,7 +53,7 @@ uint16_t rm08_adc(uint8_t channel);        /* platform.c */
 #define USART_CR1_RXNEIE     (1u << 5)
 #define USART_CR1_UE         (1u << 13)
 
-#define BT_BAUD 9600u            /* serial speed of the module */
+#define BT_BAUD 115200u          /* serial speed of the module (stock: 0x0800A440) */
 #define RING    1024u           /* power of two, as on the RD-55 (224 KB of RAM now;
                                  * 128 lost blocks of a picture upload) */
 
@@ -245,9 +242,15 @@ uint32_t rd55bt_probeBaud(void)
  * link or the probe is on.
  */
 #define BT_PWR GPIOB, 9
+#define BT_EN  GPIOA, 3         /* high with the supply (stock 0x0800A080) */
+#define BT_KEY GPIOC, 8         /* low = key of the headset */
 
 static void portOn(uint32_t baud)
 {
+    gpio_clearPin(AUDIO_BT_SEL2);
+    gpio_setMode(BT_EN, OUTPUT);
+    gpio_setPin(BT_EN);
+    gpio_setMode(BT_KEY, INPUT_PULL_UP);
     gpio_setPin(BT_PWR);
     gpio_setMode(BT_RX, INPUT_PULL_UP);
     gpio_setMode(BT_TX, ALTERNATE);
@@ -279,6 +282,9 @@ static void portOff(void)
     gpio_setMode(BT_TX, INPUT);
     gpio_setMode(BT_RX, INPUT);
     gpio_clearPin(BT_PWR);
+    gpio_clearPin(BT_EN);
+    gpio_clearPin(AUDIO_BT_SEL);
+    gpio_clearPin(AUDIO_BT_SEL2);
     offTick = (uint32_t) getTick();
 }
 
@@ -297,12 +303,11 @@ static void setBaud(uint32_t baud)
     ringOut = 0;
 }
 
+/* the speed of this module is fixed: the application is told so */
 bool rd55bt_speed(uint8_t sel, uint8_t *cur)
 {
-    *cur = (curBaud == 115200u) ? 2 : 0;
-    uint32_t b = (sel == 0) ? 9600u : ((sel == 2) ? 115200u : 0u);
-    if((b != 0) && (b != curBaud)) wantBaud = b;
-    return true;
+    (void) sel; (void) cur;
+    return false;
 }
 
 bool rd55bt_on(void)
@@ -324,6 +329,548 @@ void rd55bt_write(const uint8_t *data, size_t len)
         txIn = next;
         USART1->CR1 |= USART_CR1_TXEIE;
     }
+}
+
+
+/* ------------------------------------------------------------------------
+ * Commands and lines of the module
+ * --------------------------------------------------------------------- */
+#include "bt_RM08.h"
+#include <string.h>
+#include <stdio.h>
+
+#define ATQ     8               /* commands waiting */
+#define ATLEN   24
+#define AT_WAIT 1500u           /* ms for the answer of a command */
+
+static char     atQ[ATQ][ATLEN];
+static uint8_t  atHead = 0, atCount = 0;
+static bool     atBusy = false;
+static uint32_t atTick = 0;             /* command sent, or end of a wait */
+static uint32_t atHold = 0;             /* nothing sent before this tick */
+static bool     atHolding = false;
+static char     atLine[64];
+static uint8_t  atLineN = 0;
+static char     btLast[28];             /* last line of the module */
+static char     btVer[16];
+static uint8_t  btFail = 0;             /* commands refused or unanswered */
+static uint8_t  roleBle = 0xFF, roleBt = 0xFF;  /* 1 = slave, receiver */
+static uint8_t  cfgMode = 0xFF;         /* roles last asked for */
+static volatile bool btAudio = false, btKeyConn = false, btScan = false;
+static bool     keyArmed = false;       /* PC8 seen high since the link came up */
+static rm08bt_dev_t btDev[RM08BT_DEVS];
+static volatile uint8_t btDevN = 0;
+static volatile uint32_t scanAsked = 0;    /* tick of the search key */
+static volatile bool     scanEver  = false;
+/* headsets already connected once, the latest first; mac[0] == 0: free.
+ * want: the one asked for, known once the module says the link is up */
+static rm08bt_dev_t known[RM08BT_KNOWN];
+static rm08bt_dev_t want;
+static char         linkMac[13] = "";
+static bool         knownRead = false;
+static volatile bool knownDirty = false;    /* to be written, by the UI thread (rm08bt_store) */
+int rm08_btKnownLoad(void *buf, size_t len);
+int rm08_btKnownSave(const void *buf, size_t len);
+
+/* The storage is read and written from the UI thread only: the list of the
+ * screen and rm08bt_store(), called by the status bar. The lines of the
+ * module come on another thread and only mark the list as changed. */
+static void knownLoad(void)
+{
+    if(knownRead) return;
+    knownRead = true;
+    if(rm08_btKnownLoad(known, sizeof(known)) < 0) memset(known, 0, sizeof(known));
+    for(uint8_t i = 0; i < RM08BT_KNOWN; i++)
+    {
+        /* twelve hexadecimal digits, or the entry is not one of ours */
+        bool ok = true;
+        for(uint8_t k = 0; k < 12; k++)
+        {
+            char c = known[i].mac[k];
+            if(!(((c >= '0') && (c <= '9')) || ((c >= 'A') && (c <= 'F')) || ((c >= 'a') && (c <= 'f')))) ok = false;
+        }
+        if(!ok) memset(&known[i], 0, sizeof(known[i]));
+        known[i].mac[12] = '\0';
+        known[i].name[16] = '\0';
+    }
+}
+static int knownFind(const char *mac)
+{
+    for(uint8_t i = 0; i < RM08BT_KNOWN; i++)
+        if((known[i].mac[0] != '\0') && (memcmp(known[i].mac, mac, 12) == 0)) return i;
+    return -1;
+}
+static void knownAdd(const rm08bt_dev_t *d)
+{
+    if(d->mac[0] == '\0') return;
+    int at = knownFind(d->mac);
+    if(at == 0) return;
+    uint8_t from = (at > 0) ? (uint8_t) at : (uint8_t) (RM08BT_KNOWN - 1);
+    for(uint8_t i = from; i > 0; i--) known[i] = known[i - 1];
+    known[0] = *d;
+    knownDirty = true;
+}
+static uint8_t  gainSent[2] = { 0xFF, 0xFF };
+/* a BLE central is connected ("+IM_BLE_CONN"): what the radio sends goes to
+ * it as data, no command is taken (seen from the PC, 2026-12-18) */
+static volatile bool bleConn = false;
+static bool     appAudio = false;       /* audio link said open by the application */
+
+static void atPush(const char *cmd)
+{
+    if(atCount >= ATQ) return;
+    uint8_t i = (uint8_t) ((atHead + atCount) % ATQ);
+    strncpy(atQ[i], cmd, ATLEN - 1);
+    atQ[i][ATLEN - 1] = '\0';
+    atCount++;
+}
+
+static void atReset(uint32_t holdMs)
+{
+    atHead = 0; atCount = 0; atBusy = false; atLineN = 0;
+    atHold = (uint32_t) getTick() + holdMs;
+    atHolding = (holdMs != 0);
+    roleBle = 0xFF; roleBt = 0xFF; cfgMode = 0xFF;
+    btAudio = false; btKeyConn = false; btScan = false; keyArmed = false; bleConn = false; appAudio = false;
+    gainSent[0] = 0xFF; gainSent[1] = 0xFF;
+    btDevN = 0; btFail = 0;
+    gainSent[0] = 0xFF; gainSent[1] = 0xFF;
+    btLast[0] = '\0'; btVer[0] = '\0';
+    gpio_clearPin(AUDIO_BT_SEL);
+    gpio_clearPin(AUDIO_BT_SEL2);
+}
+
+/* the audio of the radio to the module (stock: BT_CONN, 0x0801752E) or back
+ * to the speaker; the amplifier comes back with the next opening */
+static void audioTo(bool bt)
+{
+    /* phone mode: the module carries no audio in its receiver role, with the
+     * stock firmware either (measured 2026-12-18) */
+    if(rm08_btMode(&state.settings) == 0) bt = false;
+    btAudio  = bt;
+    keyArmed = false;
+    if(bt)
+    {
+        if(!rm08_btSpk(&state.settings)) gpio_clearPin(AUDIO_AMP_PWR);
+        gpio_setPin(AUDIO_BT_SEL);
+    }
+    else
+    {
+        gpio_clearPin(AUDIO_BT_SEL);
+        gpio_clearPin(AUDIO_BT_SEL2);
+    }
+}
+
+static void atEvent(const char *l)
+{
+    const char *p;
+    if(strstr(l, "IM_BLE_CONN"))       bleConn = true;
+    else if(strstr(l, "IM_BLE_DISCN")) bleConn = false;
+    else if(strstr(l, "BLEPTT_CONN"))  { btKeyConn = true; keyArmed = false; }
+    else if(strstr(l, "BLEPTT_DISCN")) btKeyConn = false;
+    /* "+IM_BT_CONNING" (the module calling its last headset back, seen
+     * 2026-12-18) is not a link yet; "+IM_READY": the module has restarted */
+    else if(strstr(l, "BT_CONNING"))   { }
+    else if(strstr(l, "BT_CONN"))
+    {
+        audioTo(true);
+        /* the headset asked for is now a known one */
+        if(btAudio && (want.mac[0] != '\0'))
+        {
+            memcpy(linkMac, want.mac, sizeof(linkMac));
+            knownAdd(&want);
+            want.mac[0] = '\0';
+        }
+        else if(btAudio && (linkMac[0] == '\0') && (known[0].mac[0] != '\0'))
+            memcpy(linkMac, known[0].mac, sizeof(linkMac));    /* called back by the module: its last one */
+    }
+    else if(strstr(l, "BT_DISCN"))     { audioTo(false); linkMac[0] = '\0'; }
+    else if(strstr(l, "BLE_SLAVE"))    roleBle = 1;
+    else if(strstr(l, "BLE_MASTER"))   roleBle = 0;
+    else if(strstr(l, "BT_RECEIVER"))  roleBt = 1;
+    else if(strstr(l, "BT_EMITTER"))   roleBt = 0;
+    else if(strstr(l, "SCAN_START"))   btScan = true;
+    else if(strstr(l, "SCAN_STOP"))    { btScan = false; scanAsked = 0; }
+    else if(strstr(l, "IM_READY"))     { btScan = false; scanAsked = 0; audioTo(false); }
+    else if((p = strstr(l, "+VERSION:")) != NULL)
+    {
+        /* the stock firmware shows 14 characters from the 28th of the line */
+        const char *v = (strlen(p) > 28) ? p + 28 : p + 9;
+        strncpy(btVer, v, sizeof(btVer) - 1);
+        btVer[sizeof(btVer) - 1] = '\0';
+    }
+    else if((p = strstr(l, "+STATE:")) != NULL)
+    {
+        /* "+STATE: 2,0" on this module: the digits after the space */
+        const char *d = p + 7;
+        while(*d == ' ') d++;
+        if((d[0] != '\0') && (d[1] == ',') && (d[2] != '\0'))
+        {
+            bool a = (d[0] >= '2');
+            if((a != btAudio) && !appAudio) audioTo(a);
+            btKeyConn = (d[2] >= '2');
+        }
+    }
+    else if(((p = strstr(l, "+BTDEV:")) != NULL) && (strlen(p) >= 20))
+    {
+        uint8_t n = btDevN;
+        for(uint8_t i = 0; i < n; i++)
+            if(memcmp(btDev[i].mac, p + 8, 12) == 0) return;
+        if(n >= RM08BT_DEVS) return;
+        memcpy(btDev[n].mac, p + 8, 12);
+        btDev[n].mac[12] = '\0';
+        uint8_t k = 0;
+        if(strlen(p) > 21)
+            for(const char *q = p + 21; (*q != '\0') && (*q != ',') && (k < sizeof(btDev[n].name) - 1); q++)
+                btDev[n].name[k++] = *q;
+        btDev[n].name[k] = '\0';
+        btDevN = (uint8_t) (n + 1);
+    }
+}
+
+static void atEndLine(void)
+{
+    atLine[atLineN] = '\0';
+    uint8_t n = atLineN;
+    atLineN = 0;
+    if(n < 2) return;
+    if((atLine[0] == 'O') && (atLine[1] == 'K')) { atBusy = false; return; }
+    if((atLine[0] == 'E') && (atLine[1] == 'R'))
+    {
+        atBusy = false;
+        if(btFail < 255) btFail++;
+        return;
+    }
+    if(strchr(atLine, '+') == NULL) return;
+    strncpy(btLast, atLine, sizeof(btLast) - 1);
+    btLast[sizeof(btLast) - 1] = '\0';
+    atEvent(atLine);
+}
+
+/* every byte of the module: its text lines are taken out, the frames of the
+ * application (binary) pass beside */
+static void atByte(uint8_t c)
+{
+    if(c == '\n') { atEndLine(); return; }
+    if(c == '\r') return;
+    if((c < 0x20) || (c > 0x7E)) { atLineN = 0; return; }
+    if(atLineN < sizeof(atLine) - 1) atLine[atLineN++] = (char) c;
+}
+
+static const uint8_t micGainTab[6] = { 0, 3, 6, 9, 12, 14 };    /* stock 0x0802FD9D */
+static const uint8_t dacGainTab[5] = { 4, 7, 10, 13, 16 };      /* stock 0x0802FD98 */
+
+static void atTask(uint32_t now)
+{
+    /* roles: at power-on and when the mode of the menu changes */
+    uint8_t mode = rm08_btMode(&state.settings);
+    if(atHolding)
+    {
+        if((int32_t) (now - atHold) < 0) return;
+        atHolding = false;
+        /* SLEEP=0 first: left to itself the module closes its serial input
+         * when no BLE central is connected ("+IM_UARTRX_DI", seen from the
+         * PC on 2026-12-18) and no command passes any more */
+        if(cfgMode == 0xFF) { atPush("SLEEP=0"); atPush("GMR"); }
+    }
+    if((cfgMode != mode) && (atCount <= ATQ - 3))
+    {
+        /* 0: BLE slave + receiver (stock "Data"); 1: BLE master + emitter
+         * (stock "Audio"); 2: BLE slave + emitter, the application and a
+         * headset at once (not a stock combination: to be seen on the radio) */
+        bool recv  = (mode == 0);
+        bool slave = (mode != 1);
+        cfgMode = mode;
+        if(roleBt  != (recv ? 1 : 0))  atPush(recv ? "BT=RECEIVER" : "BT=EMITTER");
+        if(roleBle != (slave ? 1 : 0)) atPush(slave ? "BLE=SLAVE" : "BLE=MASTER");
+    }
+    /* the phone application says when its audio link is open: the module
+     * does not, as a receiver */
+    {
+        extern bool btlink_appAudio(void);
+        bool a = btlink_appAudio();
+        if(a != appAudio)
+        {
+            /* the received audio goes to the application as data (BTL_AUDIO):
+             * the module carries none in its receiver role */
+            extern void rm08_audTap(bool on);
+            appAudio = a;
+            rm08_audTap(a);
+            if(a && !rm08_btSpk(&state.settings)) gpio_clearPin(AUDIO_AMP_PWR);
+        }
+        extern void rm08bt_rxLine(void);
+        rm08bt_rxLine();
+    }
+    /* gains of the audio link: from the start (no command passes once a BLE
+     * central is connected, seen 2026-12-18) and when they change */
+    if(atCount <= ATQ - 2)
+    {
+        uint8_t m = rm08_btMic(&state.settings), v = rm08_btVol(&state.settings);
+        char c[ATLEN];
+        if(gainSent[0] != m)
+        {
+            snprintf(c, sizeof(c), "MICGAIN=%u", (unsigned) micGainTab[m]);
+            atPush(c);
+            gainSent[0] = m;
+        }
+        if(gainSent[1] != v)
+        {
+            snprintf(c, sizeof(c), "DACGAIN=%u", (unsigned) dacGainTab[v]);
+            atPush(c);
+            gainSent[1] = v;
+        }
+    }
+    /* the key of the headset counts once seen released */
+    if((btAudio || btKeyConn) && !keyArmed && (gpio_readPin(BT_KEY) != 0)) keyArmed = true;
+
+    if(atBusy)
+    {
+        if((now - atTick) < AT_WAIT) return;
+        atBusy = false;                         /* no answer: the next one */
+        if(btFail < 255) btFail++;
+    }
+    if(atCount == 0) return;
+    if(bleConn) return;                         /* commands wait for the central to leave */
+    const char *c = atQ[atHead];
+    atHead = (uint8_t) ((atHead + 1) % ATQ);
+    atCount--;
+    if(c[0] == '~')
+    {
+        /* a wait asked between two commands */
+        atHold = now + 1000u;
+        atHolding = true;
+        return;
+    }
+    if(c[0] == '!')
+    {
+        /* bench: sent as it is ("+++", "ATO") */
+        rd55bt_write((const uint8_t *) (c + 1), strlen(c + 1));
+        if(c[1] != '+') rd55bt_write((const uint8_t *) "\r\n", 2);
+    }
+    else
+    {
+        rd55bt_write((const uint8_t *) "AT+", 3);
+        rd55bt_write((const uint8_t *) c, strlen(c));
+        rd55bt_write((const uint8_t *) "\r\n", 2);
+    }
+    atBusy = true;
+    atTick = now;
+}
+
+bool rm08bt_audio(void)   { return btAudio; }
+/* the key of the application when it says its voice follows: it comes as data
+ * and goes out through the DAC of the MCU */
+bool rm08bt_appVoice(void)
+{
+    extern bool btlink_appVoice(void);
+    return btlink_appVoice();
+}
+/* the speaker amplifier is to stay off: audio link up, speaker not asked */
+bool rm08bt_spkOff(void)  { return (btAudio || appAudio) && !rm08_btSpk(&state.settings); }
+bool rm08bt_keyLink(void) { return btKeyConn; }
+/* searching: said by the module, or asked less than five seconds ago (its
+ * "+IM_SCAN_START" comes more than a second after the key) */
+bool rm08bt_scanning(void)
+{
+    uint32_t t = scanAsked;
+    if(t == 0) return false;
+    uint32_t age = (uint32_t) getTick() - t;
+    /* said by the module, for thirty seconds at most should its end be lost */
+    if(btScan) return age < 30000u;
+    return age < 5000u;
+}
+/* 0: no search since the radio started, 1: under way, 2: finished */
+uint8_t rm08bt_scanState(void)
+{
+    if(rm08bt_scanning()) return 1;
+    return scanEver ? 2 : 0;
+}
+
+/* the key of the headset (or of the BLE key), in the headset mode only, as
+ * the stock firmware does (0x08009EDC) */
+static volatile bool keyDriven = false;  /* PC8 held low by the radio: transmission */
+
+/*
+ * Transmission starting (on) or over: true when the voice is the one of the
+ * Bluetooth audio link -- the key that started it is the one of the
+ * application or of the headset, not the one of the radio microphone. The
+ * line of the key is then held low by the radio for the whole transmission,
+ * as the stock firmware does (0x08009E4C): the module passes the voice.
+ */
+bool rm08bt_txAudio(bool on)
+{
+    extern bool btlink_appPtt(void);
+    if(!on)
+    {
+        if(keyDriven)
+        {
+            gpio_setPin(BT_KEY);
+            gpio_setMode(BT_KEY, INPUT_PULL_UP);
+            keyDriven = false;
+            keyArmed  = false;          /* seen high again before it counts */
+        }
+        return false;
+    }
+    if(!linkOn || !btAudio) return false;
+    bool key = keyArmed && (rm08_btMode(&state.settings) != 0) && (gpio_readPin(BT_KEY) == 0);
+    /* any alternat takes the microphone of the headset while the link is up
+     * (user, 2026-12-18: the key of the hand microphone, speaking in the
+     * earpiece); the stock firmware does not transmit at all in this mode */
+    (void) btlink_appPtt;
+    if(!key)
+    {
+        gpio_clearPin(BT_KEY);
+        gpio_setMode(BT_KEY, OUTPUT);
+        gpio_clearPin(BT_KEY);
+        keyDriven = true;
+    }
+    gpio_clearPin(AUDIO_BT_SEL2);       /* not listening */
+    return true;
+}
+
+bool rm08bt_ptt(void)
+{
+    if(keyDriven) return false;
+    if(!linkOn || !keyArmed) return false;
+    if(rm08_btMode(&state.settings) == 0) return false;
+    if(!btAudio && !btKeyConn) return false;
+    return gpio_readPin(BT_KEY) == 0;
+}
+
+/* the receiver heard or not: told to the module (stock 0x0800A5B8) */
+/* the squelch as the radio last gave it: the audio link may come up, and an
+ * emission may end, while it is open (user, 2026-12-18: nothing heard in
+ * the phone) */
+static volatile bool rxOpen = false;
+void rm08bt_rxLine(void)
+{
+    if(rxOpen && btAudio && !keyDriven) gpio_setPin(AUDIO_BT_SEL2);
+    else                                gpio_clearPin(AUDIO_BT_SEL2);
+}
+void rm08bt_rxAudio(bool open)
+{
+    rxOpen = open;
+    rm08bt_rxLine();
+}
+
+/* search of the headsets around: the list is filled by the lines +BTDEV: */
+void rm08bt_search(void)
+{
+    if(!linkOn) return;
+    btDevN = 0;
+    knownLoad();
+    scanAsked = (uint32_t) getTick() | 1u;
+    scanEver  = true;
+    if(btAudio) atPush("DISCN");        /* the module does not search while linked */
+    /* the pairings stay (they went at each search until 2026-12-18: the
+     * known headsets are kept now) */
+    atPush("SCANATCN=0");
+    atPush("~");
+    atPush("SCAN");
+}
+
+void rm08bt_store(void)
+{
+    knownLoad();
+    if(!knownDirty) return;
+    knownDirty = false;
+    (void) rm08_btKnownSave(known, sizeof(known));
+}
+
+void rm08bt_forget(void)
+{
+    if(!linkOn) return;
+    if(btAudio) atPush("DISCN");
+    atPush("PAIRCLR");
+    knownLoad();
+    memset(known, 0, sizeof(known));
+    knownDirty = true;
+}
+
+/* the list of the screen: known ones, then the found ones not among them */
+static const rm08bt_dev_t *listAt(uint8_t i, bool *isKnown)
+{
+    knownLoad();
+    for(uint8_t k = 0; k < RM08BT_KNOWN; k++)
+        if(known[k].mac[0] != '\0')
+        {
+            if(i == 0) { *isKnown = true; return &known[k]; }
+            i--;
+        }
+    uint8_t n = btDevN;
+    for(uint8_t k = 0; k < n; k++)
+        if(knownFind(btDev[k].mac) < 0)
+        {
+            if(i == 0) { *isKnown = false; return &btDev[k]; }
+            i--;
+        }
+    return NULL;
+}
+uint8_t rm08bt_listCount(void)
+{
+    bool kn;
+    uint8_t n = 0;
+    while((n < RM08BT_KNOWN + RM08BT_DEVS) && (listAt(n, &kn) != NULL)) n++;
+    return n;
+}
+bool rm08bt_listGet(uint8_t i, const char **name, uint8_t *flags)
+{
+    bool kn = false;
+    const rm08bt_dev_t *d = listAt(i, &kn);
+    if(d == NULL) return false;
+    *name  = (d->name[0] != '\0') ? d->name : d->mac;
+    *flags = (uint8_t) ((kn ? RM08BT_L_KNOWN : 0) |
+                        ((btAudio && (memcmp(linkMac, d->mac, 12) == 0)) ? RM08BT_L_LINK : 0));
+    return true;
+}
+void rm08bt_listConnect(uint8_t i)
+{
+    bool kn = false;
+    const rm08bt_dev_t *d = listAt(i, &kn);
+    if(!linkOn || (d == NULL)) return;
+    bool same = btAudio && (memcmp(linkMac, d->mac, 12) == 0);
+    if(btAudio) atPush("DISCN");
+    if(same) return;                    /* the linked one: disconnected only */
+    want = *d;
+    char c[ATLEN];
+    snprintf(c, sizeof(c), "CONN=%s", d->mac);
+    atPush(c);
+}
+void rm08bt_listDelete(uint8_t i)
+{
+    bool kn = false;
+    const rm08bt_dev_t *d = listAt(i, &kn);
+    if((d == NULL) || !kn) return;
+    if(btAudio && (memcmp(linkMac, d->mac, 12) == 0)) atPush("DISCN");
+    int at = knownFind(d->mac);
+    if(at < 0) return;
+    for(uint8_t k = (uint8_t) at; k + 1 < RM08BT_KNOWN; k++) known[k] = known[k + 1];
+    memset(&known[RM08BT_KNOWN - 1], 0, sizeof(known[0]));
+    knownDirty = true;
+    /* the module only forgets all its pairings at once: done with the last */
+    if(known[0].mac[0] == '\0') atPush("PAIRCLR");
+}
+
+uint8_t rm08bt_devCount(void) { return btDevN; }
+
+const rm08bt_dev_t *rm08bt_dev(uint8_t i)
+{
+    return (i < btDevN) ? &btDev[i] : NULL;
+}
+
+void rm08bt_connect(uint8_t i)
+{
+    if(!linkOn || (i >= btDevN)) return;
+    want = btDev[i];
+    char c[ATLEN];
+    snprintf(c, sizeof(c), "CONN=%s", btDev[i].mac);
+    atPush(c);
+}
+
+/* for the menu: version, last line, commands refused */
+void rm08bt_info(const char **ver, const char **last, uint8_t *fail)
+{
+    *ver = btVer; *last = btLast; *fail = btFail;
 }
 
 void rd55bt_probe(uint32_t baud);
@@ -555,12 +1102,14 @@ void rd55bt_task(void)
             txIn = 0;
             txOut = 0;
             portOn(BT_BAUD);
+            atReset(1000u);
             linkOn = true;
             NVIC_EnableIRQ(USART1_IRQn);
         }
         else
         {
             linkOn = false;
+            atReset(0);
             if(probeBaud == 0) portOff();
         }
     }
@@ -575,15 +1124,13 @@ void rd55bt_task(void)
         wantBaud = 0;
         feTick   = now;
     }
-    // framing errors: the module is at the other speed (the application
-    // could not tell it, or told it without the radio hearing the request)
-    if((now - feTick) >= 1000u)
+    (void) feTick;
+    atTask(now);
     {
-        if((feCount >= 4) && (wantBaud == 0)) setBaud((curBaud == 115200u) ? 9600u : 115200u);
-        feCount = 0;
-        feTick  = now;
+        extern const uint8_t *rm08_audTapTake(void);
+        const uint8_t *b = rm08_audTapTake();
+        if(b != NULL) { if(bleConn) { extern bool platform_getPttStatus(void); /* squelch closed or transmitting: nothing to hear */ if(rxOpen && !platform_getPttStatus()) btlink_audio(b, 163); } else { extern void rm08_audTap(bool on); rm08_audTap(false); } }
     }
-
     // what came in since the last time, in the order it came. Several passes
     // per tick: 64 bytes each 5 ms capped the picture upload at ~1.5 KB/s
     // (a 202-byte DATA frame took 16 ms just to cross the ring, 2026-11-24);
@@ -600,6 +1147,7 @@ void rd55bt_task(void)
             ringOut  = (uint16_t) ((ringOut + 1u) & (RING - 1u));
         }
         if(k == 0) break;
+        for(uint16_t i = 0; i < k; i++) atByte(buf[i]);
         btlink_rx(buf, k, now);
         n = (uint16_t) (n + k);
     }

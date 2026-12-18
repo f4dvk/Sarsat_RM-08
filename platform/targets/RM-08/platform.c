@@ -82,6 +82,24 @@ static uint16_t adcRead(uint8_t channel)
 }
 
 /*
+ * Supply voltage, PA1 (ADC channel 1): its divider reaches the top of the ADC
+ * at about 12 V, below the 13.8 V of a mobile supply. Measured 2026-12-18
+ * with the 14.7 V scale of build 53: 13.75 V read 14.7 (the top of the
+ * ADC), 11.2 V read 13.7, 10.2 V read 12.3: about 12.05 V full range, the
+ * 12 V used before within the reading. The figure is shown as it is, up to
+ * the top of the ADC (user: "laisse les valeurs afin que je regarde ou cela
+ * sature"); rm08_vbatOver() tells the top of the ADC. 15 V at the top
+ * ("avoir 15v affiche en max si possible"): only by changing the divider.
+ */
+#define VBAT_FS_MV 12050u
+static volatile bool vbatOver;
+
+bool rm08_vbatOver(void)
+{
+    return vbatOver;
+}
+
+/*
  * Power. The bootloader, then this firmware, hold the supply on with PA11
  * (POWER_LATCH); the power switch (PE0, low = on) is only read: the radio
  * stays on until the software lets PA11 go. The normal way is OpenRTX's
@@ -291,6 +309,77 @@ void rm08_ramEarly(void)
     GPIOC->CRL  = (GPIOC->CRL & 0xF0FFFFFFu) | 0x02000000u;
     GPIOC->CRH  = (GPIOC->CRH & 0xF00FFFFFu) | 0x02200000u;
 
+    #ifdef RM08_FACTORY_RETURN
+    /*
+     * Way back to the stock firmware (2026-12-18: V0.15 sent to a radio left
+     * in its 224 KB mode stayed dark). This image does one thing: it puts the
+     * RAM size back to the 96 KB the radio left the factory with, by erasing
+     * the user system data and writing every other valid byte back, EOPB0
+     * left erased; same rule for the access protection as below. Then it
+     * stays here: backlight on and green LED = done (red LED blinking =
+     * the write failed), the power key switches the radio off. The stock
+     * firmware is then sent with the bootloader.
+     */
+    {
+        bool ok = true;
+        if(rm08_ram224())
+        {
+            bool     fapOn = (FLS_USD & 2u) != 0;
+            uint8_t  val[16];
+            uint16_t keep = 0;
+            for(uint8_t i = 1; i < 16; i++)
+            {
+                uint16_t w = USDW(i);
+                if((i != USD_EOPB0) && usdValid(w) && (w != 0x00FFu))
+                {
+                    val[i] = (uint8_t) w;
+                    keep  |= (uint16_t) (1u << i);
+                }
+            }
+            __disable_irq();
+            FLS_UNLOCK = 0x45670123u; FLS_UNLOCK = 0xCDEF89ABu;
+            FLS_USDUNL = 0x45670123u; FLS_USDUNL = 0xCDEF89ABu;
+            for(uint32_t t = 0; (t < 1000000u) && !(FLS_CTRL & (1u << 9)); t++) ;
+            ok = (FLS_CTRL & (1u << 9)) != 0;
+            if(ok)
+            {
+                FLS_CTRL |= (1u << 5);                      /* USDERS */
+                FLS_CTRL |= (1u << 6);                      /* ERSTR  */
+                ok = flsWait();
+                FLS_CTRL &= ~(1u << 5);
+                if(!fapOn) ok = usdProgram(0, 0xA5) && ok;
+                for(uint8_t i = 1; i < 16; i++)
+                    if(keep & (1u << i)) ok = usdProgram(i, val[i]) && ok;
+            }
+            if(ok)
+            {
+                for(volatile uint32_t i = 0; i < 200000u; i++) ;
+                NVIC_SystemReset();                 /* the option bytes load at reset */
+                while(1) ;
+            }
+        }
+        /* 96 KB (or a failed write): wait for the power key, PE0 low,
+         * after it has been seen released */
+        RCC->APB2ENR |= RCC_APB2ENR_IOPEEN;
+        __DSB();
+        GPIOE->CRL  = (GPIOE->CRL & 0xFFFFFFF0u) | 0x00000008u;    /* PE0 input */
+        GPIOE->BSRR = 1u;                                          /* pull-up   */
+        uint8_t  released = 0;
+        uint32_t n = 0;
+        while(1)
+        {
+            if(ok) GPIOC->BSRR = 1u << 14;
+            else if((++n & 0x1FFFFu) == 0) GPIOC->ODR ^= 1u << 13;
+            if((GPIOE->IDR & 1u) != 0) released = 1;
+            else if(released)
+            {
+                for(volatile uint32_t i = 0; i < 100000u; i++) ;
+                if((GPIOE->IDR & 1u) == 0) { GPIOC->BRR = (1u << 15) | (1u << 6) | (1u << 13) | (1u << 14); while(1) ; }
+            }
+        }
+    }
+    #endif
+
     if(rm08_ram224())
     {
         GPIOC->BSRR = 1u << 13;
@@ -465,9 +554,10 @@ void platform_terminate()
 
 uint16_t platform_getVbat()
 {
-    /* Divider of the open firmware: full scale = 12 V */
-    uint32_t mv = (adcRead(ADC_VBAT_CH) * 12000u + 2047u) / 4095u;
-    return (uint16_t) mv;
+    uint32_t raw = adcRead(ADC_VBAT_CH);
+    if(raw >= 4080u)     vbatOver = true;      /* the top of the ADC */
+    else if(raw < 4050u) vbatOver = false;
+    return (uint16_t) ((raw * VBAT_FS_MV + 2047u) / 4095u);
 }
 
 uint8_t platform_getMicLevel()
@@ -491,7 +581,9 @@ bool platform_getPttStatus()
     #ifdef RM08_TX_ENABLE
     /* the PTT of the hand microphone only: PE3, its key below, is the 1750
      * Hz key (keyboard_RM08.c, user 2026-12-14) */
-    return gpio_readPin(PTT_MIC) == 0;
+    extern bool rm08bt_ptt(void);   /* key of a Bluetooth headset (bt_RM08.c) */
+    extern bool btlink_appPtt(void); /* key of the phone application (btlink_RD55.c) */
+    return (gpio_readPin(PTT_MIC) == 0) || rm08bt_ptt() || btlink_appPtt();
     #else
     /* Receive only for now: the PTT does nothing */
     return false;

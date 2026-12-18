@@ -351,6 +351,9 @@ void *ui_threadFunc(void *arg)
 #endif
             rtx_cfg.micGain     = state.settings.mic_gain;
 #ifdef PLATFORM_RM08
+            rtx_cfg.micAgc      = rm08_micAgc(&state.settings) ? 1 : 0;
+#endif
+#ifdef PLATFORM_RM08
             {
                 /* one correction per band (UV-K5 bands): the radio driver
                  * gets the one of each of its two receivers, the frequency
@@ -394,6 +397,12 @@ void *ui_threadFunc(void *arg)
             freq_t txf = state.channel.tx_frequency;
             bool   ham = ((txf >= 144000000) && (txf <= 146000000)) ||
                          ((txf >= 430000000) && (txf <= 440000000));
+#ifdef PLATFORM_RM08
+            // the lock lets through the CB (40 CEPT channels, licence-free)
+            // and the 10 m band; the rest of 26-30 MHz needs it off
+            ham = ham || ((txf >= 26965000) && (txf <= 27405000)) ||
+                         ((txf >= 28000000) && (txf <= 29700000));
+#endif
             rtx_cfg.txDisable = state.channel.rx_only || state.txDisable ||
                                 (state.settings.tx_lock && !ham);
             // APRS beacon and calibration tone: sent from the menus too,
@@ -420,7 +429,14 @@ void *ui_threadFunc(void *arg)
             memset(rtx_cfg.destination_address, 0, sizeof(rtx_cfg.destination_address));
             memcpy(rtx_cfg.destination_address, state.settings.m17_dest,
                    sizeof(state.settings.m17_dest) - 1);
-            memcpy(rtx_cfg.pwrTrim, state.settings.pwr_trim, sizeof(rtx_cfg.pwrTrim));
+            memcpy(rtx_cfg.pwrTrim, state.settings.pwr_trim, sizeof(state.settings.pwr_trim));
+#ifdef PLATFORM_RM08
+            {
+                // 26-30 MHz: trims of this session only (ui_v6.c)
+                extern int8_t ui_lowTrim[3];
+                memcpy(rtx_cfg.pwrTrim + 6, ui_lowTrim, 3);
+            }
+#endif
 
             pthread_mutex_unlock(&rtx_mutex);
 

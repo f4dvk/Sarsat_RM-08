@@ -135,7 +135,23 @@ enum btlinkType   { BTL_HELLO = 1, BTL_BEGIN, BTL_DATA, BTL_END, BTL_ABORT,
                     BTL_DECRX, BTL_IMGINFO, BTL_IMGREAD, BTL_SSTVTX,
                     BTL_MODESET, BTL_SPEED, BTL_PANEL, BTL_VFOSEL,
                     BTL_CHLIST, BTL_CHREAD, BTL_CHWRITE, BTL_CHDEL,
-                    BTL_TIMESET, BTL_HFREAD };
+                    BTL_TIMESET, BTL_HFREAD,
+                    BTL_PTT = 0x27,
+                    BTL_AUDIO = 0x29 };     /* RM-08, radio -> app: received audio, pred(2) index(1) + 160 bytes IMA ADPCM 8 kHz */     /* RM-08 bench: command[..] -> state(5) and the last lines of the module */
+
+/*
+ * RM-08, 27 PTT  on(1) [audio(1)] -> status(1) audio(1: 1 = audio routed to the module)
+ * audio = 1: the phone has opened its hands-free audio link to the radio (the
+ * module does not tell it in this role, seen 2026-12-18): the audio of the
+ * radio goes to the module until audio = 0 or 5 s without such a frame.
+ * The key of the application: the radio transmits while frames with on = 1
+ * keep coming (one every 500 ms or so), and stops on on = 0 or 1.5 s after
+ * the last one -- a phone gone away never leaves the radio on the air. The
+ * voice comes by the Bluetooth audio link of the phone (hands-free profile).
+ */
+bool btlink_appPtt(void);
+bool btlink_appAudio(void);
+void btlink_audio(const uint8_t *blk, uint8_t len);
 /*
  * Memory channels (the list of the radio: positions 0..count-1, and 199, the
  * APRS channel, always there). A channel on the link, 34 bytes:
@@ -163,7 +179,8 @@ enum btlinkType   { BTL_HELLO = 1, BTL_BEGIN, BTL_DATA, BTL_END, BTL_ABORT,
 #define BTL_CH_WIRE 34
 #define BTL_CH_WIRE_POS (BTL_CH_WIRE + 8)
 #define BTL_CH_NOPOS    0x7FFFFFFF
-/* The POLL status ends with model(1): 1 = RD-55 Pro, 2 = RM-08 (absent
+/* The POLL status ends with model(1): 1 = RD-55 Pro, 4 = RM-08, two VFOs
+ * (2 = the same screens on three VFOs, 3 = taken by the application; absent
  * on older firmware: RD-55).
  * BTL_PANEL (0x1E), RM-08: what its main screen shows, for the copy of the
  * screen in the application ->

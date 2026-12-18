@@ -1514,9 +1514,101 @@ void _ui_drawMenuChannel(ui_state_t* ui_state)
 #endif
 }
 
+#ifdef PLATFORM_RM08
+#include "drivers/BT/bt_RM08.h"
+/* RM-08: this screen is the list of the Bluetooth headsets (no DMR contacts
+ * on this radio). Known ones first, then the ones the search finds. */
+uint8_t ui_btListDel = 0xFF;            /* entry whose deletion waits for its second key */
+#endif
+
 void _ui_drawMenuContacts(ui_state_t* ui_state)
 {
     gfx_clearScreen();
+#ifdef PLATFORM_RM08
+    {
+        /* the search: said while it runs and when it has ended (user,
+         * 2026-12-18) */
+        uint8_t ss = rm08bt_scanState();
+        _ui_drawStatusBar((ss == 1) ? "Searching..." : ((ss == 2) ? "Search done" : "BT devices"), false);
+        uint8_t n = rm08bt_listCount();
+        if(n == 0)
+        {
+            point_t p = {4, MENU_ROW_Y(2) + 12};
+            gfx_print(p, FONT_SIZE_8PT, TEXT_ALIGN_LEFT, color_white, "%s",
+                      (ss == 1) ? "searching..." : ((ss == 2) ? "none found" : "no device"));
+            return;
+        }
+        uint8_t sel = ui_state->menu_selected;
+        if(sel >= n) sel = (uint8_t) (n - 1);
+        /* one full line per headset (user, 2026-12-18: not the two column
+         * list): five lines, the selected one inverted, its state on the
+         * right; the keys and the position on the last row */
+        enum { ROWS = 5, ROW_H = 18, ROW_Y0 = 18 };
+        static uint8_t top = 0;
+        if(sel < top) top = sel;
+        if(sel >= top + ROWS) top = (uint8_t) (sel - ROWS + 1);
+        if(top + ROWS > n) top = (n > ROWS) ? (uint8_t) (n - ROWS) : 0;
+        uint8_t selFl = 0;
+        for(uint8_t r = 0; (r < ROWS) && (top + r < n); r++)
+        {
+            uint8_t     i  = (uint8_t) (top + r);
+            const char *name;
+            uint8_t     fl = 0;
+            if(!rm08bt_listGet(i, &name, &fl)) break;
+            bool    on = (i == sel);
+            int16_t y  = (int16_t) (ROW_Y0 + r * ROW_H);
+            if(on)
+            {
+                selFl = fl;
+                point_t rp = {0, y};
+                gfx_drawRect(rp, SCREEN_W, ROW_H - 1, color_white, true);
+            }
+            color_t c = on ? color_black : ((fl & RM08BT_L_KNOWN) ? color_white : color_grey);
+            const char *st = (on && (ui_btListDel == i)) ? "delete?" :
+                             ((fl & RM08BT_L_LINK) ? "linked" : ((fl & RM08BT_L_KNOWN) ? "known" : "new"));
+            uint16_t sw = gfx_getTextWidth(FONT_SIZE_6PT, st);
+            point_t sp = {(int16_t) (SCREEN_W - 3 - sw), (int16_t) (y + 12)};
+            gfx_print(sp, FONT_SIZE_6PT, TEXT_ALIGN_LEFT,
+                      (on && (ui_btListDel == i)) ? color_black : c, "%s", st);
+            /* the name, cut to what is left of the line */
+            char nm[18];
+            sniprintf(nm, sizeof(nm), "%s", name);
+            fontSize_t f = FONT_SIZE_8PT;
+            uint16_t room = (uint16_t) (SCREEN_W - 3 - sw - 8);
+            if(gfx_getTextWidth(f, nm) > room) f = FONT_SIZE_6PT;
+            for(size_t k = strlen(nm); (k > 1) && (gfx_getTextWidth(f, nm) > room); k--) nm[k - 1] = '\0';
+            point_t np = {3, (int16_t) (y + 13)};
+            gfx_print(np, f, TEXT_ALIGN_LEFT, c, "%s", nm);
+        }
+        {
+            /* the keys by their names on the radio (user, 2026-12-18:
+             * "BAND: del"); the position goes when the line would not hold
+             * both, and the short wording when the keys alone do not fit */
+            char b[32], pos[8];
+            sniprintf(pos, sizeof(pos), "%u/%u", (unsigned) (sel + 1), (unsigned) n);
+            uint16_t pw = gfx_getTextWidth(FONT_SIZE_6PT, pos);
+            sniprintf(b, sizeof(b), "%s%s", (selFl & RM08BT_L_LINK) ? "MENU: unlink" : "MENU: link",
+                      (selFl & RM08BT_L_KNOWN) ? "  BAND: del" : "");
+            uint16_t w = gfx_getTextWidth(FONT_SIZE_6PT, b);
+            if(w > SCREEN_W - 6)
+            {
+                sniprintf(b, sizeof(b), "%s%s", (selFl & RM08BT_L_LINK) ? "MENU: off" : "MENU: on",
+                          (selFl & RM08BT_L_KNOWN) ? " BAND: del" : "");
+                w = gfx_getTextWidth(FONT_SIZE_6PT, b);
+            }
+            if(w + pw + 12 <= SCREEN_W)
+            {
+                point_t cp = {3, (int16_t) (SCREEN_H - 3)};
+                gfx_print(cp, FONT_SIZE_6PT, TEXT_ALIGN_LEFT, color_grey, "%s", pos);
+            }
+            int16_t hx = (int16_t) (SCREEN_W - 3 - w);
+            if(hx < 3) hx = 3;
+            point_t hp = {hx, (int16_t) (SCREEN_H - 3)};
+            gfx_print(hp, FONT_SIZE_6PT, TEXT_ALIGN_LEFT, color_grey, "%s", b);
+        }
+        return;
+    }
+#endif
     // Print "Contacts" on top bar
     _ui_drawStatusBar(currentLanguage->contacts, false);
     // Print contact entries
