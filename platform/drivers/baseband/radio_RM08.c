@@ -2037,6 +2037,48 @@ TX_COLD static void txSource(void)
     }
 }
 
+/*
+ * DTMF from the keypad while transmitting. V0.15 makes it with both tones of
+ * the chip (0x0801033C: 0x71 = row, 0x72 = column, 0x70 = 0xC5C5): measured
+ * here 2026-12-18, the pair comes out with third-order products 17 to 19 dB
+ * under the tones (1721 Hz for the 1, heard as a third tone), at 4.4 kHz
+ * peak as at 3.1 kHz, and the column 7 to 11 dB over the row. So the two
+ * sines are made by the MCU and sent through the DAC, the path of the voice
+ * of the application, flat and linear: row 1.0 kHz, column 2.0 kHz of
+ * deviation (the 6 dB an octave a receiver takes back), half in narrow.
+ * Key 1..12 = 1..9, 0, *, #; 0 = none. Set by the user interface, applied
+ * here by the thread of the radio.
+ */
+volatile uint8_t rm08_dtmfKey = 0;
+static uint8_t   dtmfCur = 0;
+void rm08_voiceDtmf(uint16_t f1, uint16_t f2, uint16_t a1, uint16_t a2);
+
+TX_COLD void radio_rm08DtmfPoll(void)
+{
+    static const uint16_t row[12] = { 697, 697, 697, 770, 770, 770, 852, 852, 852, 941, 941, 941 };
+    static const uint16_t col[12] = { 1209, 1336, 1477, 1209, 1336, 1477, 1209, 1336, 1477, 1336, 1209, 1477 };
+    uint8_t k = rm08_dtmfKey;
+    if(!ready || (radioStatus != TX) || (config->txMcu != 0) || config->tonePtt || (k > 12)) k = 0;
+    if(k == dtmfCur) return;
+    dtmfCur = k;
+    if(k != 0)
+    {
+        if(!rm08_voiceRun(true)) { dtmfCur = 0; return; }
+        bool narrow = (config->bandwidth == BW_12_5);
+        /* 57 counts = 1.0 kHz */
+        rm08_voiceDtmf(row[k - 1], col[k - 1], narrow ? (57u * 128u) : (57u * 256u),
+                       narrow ? (114u * 128u) : (114u * 256u));
+        gpio_setPin(AUDIO_MIC_SEL);
+        gpio_setPin(AUDIO_DAC_SEL);
+    }
+    else
+    {
+        rm08_voiceDtmf(0, 0, 0, 0);
+        if(!rm08bt_appVoice()) (void) rm08_voiceRun(false);
+        txSource();                         /* the voice again, whichever it was */
+    }
+}
+
 void radio_txAudioSource()
 {
     if(ready && (radioStatus == TX)) txSource();
@@ -2178,6 +2220,7 @@ void radio_disableRtx()
     DAC->DHR12R2 = 0;                       /* PA power: none, first */
     txApcNow     = 0;
     radio_rm08AfskStop();                   /* Tone1 AFSK: no more bits */
+    dtmfCur = 0;
     (void) rm08bt_txAudio(false);
     (void) rm08_voiceRun(false);
     gpio_setPin(AUDIO_MIC_SEL);

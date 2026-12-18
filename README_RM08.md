@@ -40,6 +40,12 @@ La description des menus et des décodeurs se trouve dans [README.md](README.md)
     UHF 22 / 10 / 5 W, 26-30 MHz 7 / 2,5 / 1 W (prise 27 MHz) ;
   - bande étroite conforme ; profil FM d'usine en émission ;
   - 1750 Hz (touche sous le PTT), CTCSS et DCS ;
+  - DTMF : pendant une émission FM au PTT, tenir une touche 0 à 9, * ou #
+    du micro envoie ses deux tons à la place de la voix. Ils sont fabriqués
+    par le processeur et sortent par le DAC (rangée 0,9 kHz, colonne 2,1 kHz
+    d'excursion, mesurés sans raie parasite) : la paire de générateurs du
+    BK4829, qu'emploie le firmware Radtel, donnait des produits
+    d'intermodulation 17 à 19 dB sous les tons ;
   - balise APRS par le générateur de tonalité du BK4829, excursion fixée à
     3,0 kHz (`AFSK_DEV` dans `radio_RM08.c`) ;
   - SSTV par le même générateur, au même niveau : les tons sont mis en file

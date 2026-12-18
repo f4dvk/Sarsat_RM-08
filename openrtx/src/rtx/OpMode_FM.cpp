@@ -222,6 +222,9 @@ static bool aprsBk = false;             // the frame on the air goes by Tone1
 #endif
 #if defined(PLATFORM_DM1701) || defined(PLATFORM_MDUV3x0) || defined(PLATFORM_RD55)
 extern "C" void radio_txAudioSource(void);
+#ifdef PLATFORM_RM08
+extern "C" void radio_rm08DtmfPoll(void);
+#endif
 #else
 static void radio_txAudioSource(void) { }
 #endif
@@ -1543,6 +1546,11 @@ void OpMode_FM::update(rtxStatus_t *const status, const bool newCfg)
 
         status->opStatus = TX;
     }
+
+#ifdef PLATFORM_RM08
+    // DTMF of the keypad during a PTT transmission (radio_RM08.c)
+    if(ptt && (status->opStatus == TX)) radio_rm08DtmfPoll();
+#endif
 
     // 1750 Hz key during a PTT transmission: tone in place of the microphone
     if(!status->tonePtt) toneLatch = false;

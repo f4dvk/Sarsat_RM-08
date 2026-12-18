@@ -2583,6 +2583,26 @@ void ui_updateFSM(bool *sync_rtx)
             }
             return;
         }
+#ifdef PLATFORM_RM08
+        // DTMF: a digit, * or # held while the PTT transmits in FM sends its
+        // two tones in place of the microphone, as the stock firmware does
+        {
+            extern volatile uint8_t rm08_dtmfKey;
+            static const uint32_t dk[12] = { KEY_1, KEY_2, KEY_3, KEY_4, KEY_5, KEY_6,
+                                             KEY_7, KEY_8, KEY_9, KEY_0, KEY_STAR, KEY_HASH };
+            uint8_t k = 0;
+            if(platform_getPttStatus() && (state.channel.mode == OPMODE_FM))
+            {
+                for(uint8_t i = 0; i < 12; i++)
+                    if(msg.keys & dk[i]) { k = (uint8_t) (i + 1); break; }
+                rm08_dtmfKey = k;
+                if((msg.keys & (KEY_0 | KEY_1 | KEY_2 | KEY_3 | KEY_4 | KEY_5 | KEY_6 | KEY_7 |
+                                KEY_8 | KEY_9 | KEY_STAR | KEY_HASH)) != 0)
+                    return;
+            }
+            else rm08_dtmfKey = 0;
+        }
+#endif
         // Programmable side keys F1 / MONI / F2 (MENU -> Radio)
         if(_ui_sideKeys(msg, sync_rtx))
             return;

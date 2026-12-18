@@ -75,8 +75,33 @@ static const int16_t voStep[89] = {
     27086,29794,32767 };
 static const int8_t voIdxT[8] = { -1,-1,-1,-1,2,4,6,8 };
 
+/* DTMF of the keypad: two sines in place of the voice, phase accumulators at
+ * the 8 kHz of the player; amplitudes in DAC counts x 256 for a +-127 sine */
+static const int8_t      voSine[64] = {0,12,25,37,49,60,71,81,90,98,106,112,117,122,125,126,127,126,125,122,117,112,106,98,90,81,71,60,49,37,25,12,0,-12,-25,-37,-49,-60,-71,-81,-90,-98,-106,-112,-117,-122,-125,-126,-127,-126,-125,-122,-117,-112,-106,-98,-90,-81,-71,-60,-49,-37,-25,-12};
+static volatile uint16_t voInc1 = 0, voInc2 = 0, voAmp1 = 0, voAmp2 = 0;
+static uint16_t          voPh1 = 0, voPh2 = 0;
+
+static inline int32_t voSin(uint16_t ph)
+{
+    /* 64 points and a straight line between two of them */
+    uint8_t i = (uint8_t) (ph >> 10);
+    int32_t a = voSine[i], b = voSine[(i + 1) & 63];
+    return a * 1024 + (b - a) * (int32_t) (ph & 1023);       /* x 1024 */
+}
+
 static inline void voTick()
 {
+    if(voInc1 != 0)
+    {
+        voPh1 = (uint16_t) (voPh1 + voInc1);
+        voPh2 = (uint16_t) (voPh2 + voInc2);
+        /* sines brought to +-1016 first: the products stay within 32 bits */
+        int32_t s = ((voSin(voPh1) >> 7) * (int32_t) voAmp1 + (voSin(voPh2) >> 7) * (int32_t) voAmp2) / (127 * 8 * 256);
+        if(s >  (DAC_MID - 1)) s =  DAC_MID - 1;
+        if(s < -DAC_MID)       s = -DAC_MID;
+        DAC->DHR12R1 = (uint32_t) (DAC_MID + s);
+        return;
+    }
     if(voPos >= 2 * VO_BYTES)
     {
         if(voPlay) { voRd = (uint8_t) ((voRd + 1) % VO_RING); voCnt--; voPlay = false; }
@@ -132,6 +157,16 @@ extern "C" __attribute__((section(".restext.tx"), noinline)) void rm08_voicePut(
     voCnt++;
 }
 
+/* two tones (Hz, 0 = back to the voice), each with its peak in DAC counts
+ * x 256 (17.5 Hz of deviation a count, measured 2026-12-18) */
+extern "C" __attribute__((section(".restext.tx"), noinline)) void rm08_voiceDtmf(uint16_t f1, uint16_t f2, uint16_t a1, uint16_t a2)
+{
+    FastInterruptDisableLock dLock;
+    voAmp1 = a1; voAmp2 = a2;
+    voInc2 = (uint16_t) (((uint32_t) f2 * 65536u) / 8000u);
+    voInc1 = (uint16_t) (((uint32_t) f1 * 65536u) / 8000u);
+}
+
 extern "C" __attribute__((section(".restext.tx"), noinline)) void rm08_voiceLevel(uint16_t q8) { voLevel = q8; }
 
 /* started with the transmission, stopped with it; false if the DAC is taken */
@@ -151,6 +186,7 @@ extern "C" __attribute__((section(".restext.tx"), noinline)) bool rm08_voiceRun(
     if(voOn) return true;
     if((ctx != NULL) && (ctx->running != 0)) return false;
     voWr = voRd = voCnt = 0; voPlay = false; voPos = 2 * VO_BYTES;
+    voInc1 = 0;
     voOn = true;
     DAC->DHR12R1 = DAC_MID;
     DAC->CR |= 1u;
