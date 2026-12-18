@@ -1,0 +1,102 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# SPDX-FileCopyrightText: Copyright 2020-2026 OpenRTX Contributors
+#
+# This file is part of OpenRTX.
+
+#Build dirs
+/build*
+
+# Meson wrap lock file
+subprojects/.wraplock
+
+# Prerequisites
+*.d
+
+# Compiled Object files
+*.slo
+*.lo
+*.o
+*.obj
+
+# Precompiled Headers
+*.gch
+*.pch
+
+# Compiled Dynamic libraries
+*.so
+*.dylib
+*.dll
+
+# Fortran module files
+*.mod
+*.smod
+
+# Compiled Static libraries
+*.lai
+*.la
+*.a
+*.lib
+
+# Executables
+*.exe
+*.out
+*.app
+
+# Binaries
+*.bin
+*.elf
+*.hex
+*.map
+
+# Python byte-compiled
+*/__pycache__
+
+# Python virtual environments
+.venv/
+
+# Kdevelop files
+*.kdev4
+.kdev4/
+
+# gutentags
+tags
+
+
+# subprojects
+subprojects/radio_tool
+subprojects/codec2
+subprojects/tinyusb
+subprojects/XPowersLib
+subprojects/catch2
+
+# ignore log files
+*.log
+
+# ignore linux openrtx emulator history file
+.emulatorsh_history
+
+# Compiled script
+scripts/get_demod_log
+
+# OpenRTX Codeplugs
+*.rtxc
+
+# Sarsat_DM-1701
+!build.sh
+tests/sarsat/test_engine_wav
+tests/decoders/test_dec
+tests/decoders/*.o
+tests/decoders/sstv_out.ppm
+tests/rd55_nvm/test_nvm
+tools/dmr_rptsim/logs/
+
+# appli Android : le paquet va dans la release GitHub, pas dans le depot
+release/*.apk
+# firmware du RM-08 : construit depuis le commit etiquete, joint a la release
+release/sarsat_rm08.*
+release/*.zip
+release/sarsat_rd55_build*.dat
+
+# image personnelle avec le patch SSB de Silicon Labs (tools/rm08_ssb.py) : jamais dans le depot
+release/*ssb*
+*_ssb.binX

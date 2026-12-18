@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Une image (cadre, soleil, relief) barree des lignes d'un balayage SSTV -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <path
+        android:pathData="M32,36h44a4,4 0,0 1,4 4v28a4,4 0,0 1,-4 4h-44a4,4 0,0 1,-4 -4v-28a4,4 0,0 1,4 -4z"
+        android:strokeColor="#FFFFFF"
+        android:strokeWidth="3.5"
+        android:fillColor="#00000000" />
+    <path
+        android:pathData="M33,66l12,-14l9,9l7,-6l14,11z"
+        android:fillColor="#FFFFFF" />
+    <path
+        android:pathData="M65,46m-4,0a4,4 0,1 1,8 0a4,4 0,1 1,-8 0"
+        android:fillColor="#FF8200" />
+    <path
+        android:pathData="M28,78h52M28,84h34"
+        android:strokeColor="#FF8200"
+        android:strokeWidth="3"
+        android:strokeLineCap="round" />
+</vector>

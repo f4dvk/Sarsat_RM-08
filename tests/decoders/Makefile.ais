@@ -1,0 +1,10 @@
+# Host test of the AIS receiver (see test_ais.c):
+#   make -f Makefile.ais && ./test_ais
+R      = ../..
+CFLAGS = -std=c99 -O2 -g -Wall -Wextra -I$(R)/openrtx/include
+
+test_ais: test_ais.c $(R)/openrtx/src/protocols/DECODERS/ais.c $(R)/openrtx/include/protocols/DECODERS/ais.h
+	$(CC) $(CFLAGS) -o $@ test_ais.c $(R)/openrtx/src/protocols/DECODERS/ais.c -lm
+
+clean:
+	rm -f test_ais

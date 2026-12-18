@@ -1,0 +1,61 @@
+# Sarsat_RD-55: build of the RD-55 Pro firmware and host tests of the
+# decoders and of the settings storage. Replaces the OpenRTX workflows
+# (clang-format check, build of every OpenRTX radio, stale-issue bot, symbol
+# regeneration), which do not apply to this fork.
+name: "Sarsat RD-55 build and tests"
+on:
+  workflow_dispatch:
+  push:
+  pull_request:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  firmware:
+    name: RD-55 Pro firmware
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      # Same command as on the PC: OpenRTX devcontainer image, Miosix toolchain,
+      # then the BF_5RH update file (tools/rd55_dat.py)
+      - name: Build RD-55 Pro
+        run: ./build.sh rd55
+      - name: Keep the firmware
+        uses: actions/upload-artifact@v4
+        with:
+          name: sarsat-rd55-firmware
+          path: release/sarsat_rd55.*
+          retention-days: 30
+
+  host-tests:
+    name: Tests on the PC
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: tests/decoders
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: APRS transmitter against the receiver
+        run: make test_aprstx && ./test_aprstx
+      - name: APRS digipeater and KISS
+        run: make test_aprsdigi && ./test_aprsdigi
+      - name: FLEX
+        run: make -f Makefile.flex && ./test_flex
+      - name: AIS
+        run: make -f Makefile.ais && ./test_ais
+      - name: DSC / ATIS
+        run: make -f Makefile.dsc && ./test_dsc
+      - name: SSTV transmitter, its picture and the Bluetooth transfer
+        run: make -C ../sstv_tx test
+      - name: JPEG decoder against PIL
+        run: python3 -m pip install --quiet --break-system-packages pillow numpy && make -C ../jpgd test
+      # these need files that are not in the repository (WAV recordings, dump
+      # of the radio's external flash): built only
+      - name: Decoder bench, SARSAT engine and settings storage (build only)
+        run: make test_dec && make -C ../sarsat && make -C ../rd55_nvm

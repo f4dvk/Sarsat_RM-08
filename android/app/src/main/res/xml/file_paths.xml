@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- La photo prise avec l'appareil est ecrite ici par l'application Appareil photo -->
+<paths>
+    <cache-path name="shots" path="shots/" />
+</paths>
