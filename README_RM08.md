@@ -35,6 +35,12 @@ La description des menus et des décodeurs se trouve dans [README.md](README.md)
     dans l'oreillette et émission par son micro.
 - Micro à main : LED verte en réception, clavier, réglage de gain (Mic,
   MicAGC).
+- Mémoire SPI du poste : en plus des réglages, des canaux et de l'historique,
+  l'appli y envoie la table des satellites, une photo pour l'émission SSTV et
+  le patch BLU. Chacune de ces zones n'est prise que si elle est entièrement
+  vierge ou déjà à ce firmware : rien du firmware Radtel ne peut y être
+  effacé (ses données vont de 0x07F000 à 0x082FFF sur le poste d'essai, nos
+  zones de 0x040000 à 0x079FFF).
 - Émission **sur charge 50 Ω** :
   - puissances (H / M / L, mesurées sur charge) : VHF 25 / 10 / 5 W,
     UHF 22 / 10 / 5 W, 26-30 MHz 7 / 2,5 / 1 W (prise 27 MHz) ;

@@ -180,6 +180,7 @@ static void aprsTextLoad(void);
 static void msgToLoad(void);
 static void msgDirLoad(void);
 static bool flashOk   = false;      /* the known flash answered at start */
+static bool areaOk    = false;      /* the same, for the areas taken only when blank or ours (picture, SSB patch, satellites) */
 static bool calOk     = false;      /* RM-08: the factory calibration may be read */
 
 static bool inRange(uint32_t address, size_t len, uint32_t start, uint32_t end)
@@ -373,12 +374,17 @@ void nvm_init()
     bool present = flashPresent();
     flashOk = present;
     calOk   = present;
-    /* RM-08: settings, channels and history ARE kept (storageOk below:
-     * the settings window was blank on the user's radio; the stock
-     * firmware V0.15 names no address of 0x040000 - 0x079FFF; user
-     * 2026-12-17: "on garde la mémoire active"). Only the picture area and
-     * the raw reads of the application stay off. */
+    /* RM-08: settings, channels and history are kept (storageOk below: the
+     * settings window was blank on the user's radio; user 2026-12-17: "on
+     * garde la mémoire active"). The picture, the SSB patch and the table of
+     * the satellites have their areas too (areaOk): each is taken only when
+     * blank or already ours, so nothing of the stock firmware can be lost
+     * there. Read on the user's radio, 2026-12-18: 0x012000 - 0x05FFFF and
+     * 0x076000 - 0x07EFFF blank, the data of the stock firmware from
+     * 0x07F000 to 0x082FFF. Only the raw reads of the application stay off
+     * (flashOk): their addresses are those of another radio. */
     flashOk = false;
+    areaOk  = present;
     bool usable  = present && windowUsable();
     storageOk = usable;
     rm08_log("RM08: flash id %02X %02X %02X, known %d, window usable %d",
@@ -990,14 +996,14 @@ static int imgClaim(void)
 
 int rd55_imgRead(uint32_t off, void *data, size_t len)
 {
-    if(!flashOk || !inImg(off, len)) return -1;
+    if(!areaOk || !inImg(off, len)) return -1;
     return (nvm_devRead(&rawFlash, IMG_START + off, data, len) < 0) ? -1 : 0;
 }
 
 int rd55_imgBegin(uint32_t len)
 {
     imgOpen = 0;
-    if(!flashOk || !inImg(0, len)) return -EACCES;
+    if(!areaOk || !inImg(0, len)) return -EACCES;
 
     if(!imgClaimed())
     {
@@ -1014,7 +1020,7 @@ int rd55_imgBegin(uint32_t len)
 int rd55_imgWrite(uint32_t off, const void *data, size_t len)
 {
     /* only inside what rd55_imgBegin() erased */
-    if(!flashOk || !inImg(off, len) || (len > imgOpen) || (off > (imgOpen - len))) return -EACCES;
+    if(!areaOk || !inImg(off, len) || (len > imgOpen) || (off > (imgOpen - len))) return -EACCES;
 
     uint32_t address = IMG_START + off;
     if(nvm_devWrite(&rawFlash, address, data, len) < 0) return -EIO;
@@ -1043,13 +1049,13 @@ int rd55_imgWrite(uint32_t off, const void *data, size_t len)
  */
 static int areaRead(uint32_t start, uint32_t end, uint32_t off, void *data, size_t len)
 {
-    if(!flashOk || !inRange(start + off, len, start, end)) return -EACCES;
+    if(!areaOk || !inRange(start + off, len, start, end)) return -EACCES;
     return (nvm_devRead(&rawFlash, start + off, data, len) < 0) ? -EIO : 0;
 }
 
 static int areaErase(uint32_t start, uint32_t end, const uint8_t magic[4])
 {
-    if(!flashOk) return -EACCES;
+    if(!areaOk) return -EACCES;
 
     uint8_t m[4];
     if(nvm_devRead(&rawFlash, start, m, sizeof(m)) < 0) return -EIO;
@@ -1068,7 +1074,7 @@ static int areaErase(uint32_t start, uint32_t end, const uint8_t magic[4])
 
 static int areaWrite(uint32_t start, uint32_t end, uint32_t off, const void *data, size_t len)
 {
-    if(!flashOk || !inRange(start + off, len, start, end)) return -EACCES;
+    if(!areaOk || !inRange(start + off, len, start, end)) return -EACCES;
 
     uint32_t address = start + off;
     if(nvm_devWrite(&rawFlash, address, data, len) < 0) return -EIO;
