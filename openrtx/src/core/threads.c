@@ -206,6 +206,7 @@ void *ui_threadFunc(void *arg)
             rtx_cfg.sarsatGain  = state.settings.sarsat_gain;
 #endif
             rtx_cfg.decoder     = state.decoder;
+            rtx_cfg.afMute      = state.dec_mute ? 1 : 0;
             rtx_cfg.ismScan     = state.ism_scan && (state.channel.mode == OPMODE_DECODER) &&
                                   (state.decoder == DEC_ISM);
             // Background APRS like the UV-K5 v6: FM reception on 144-148 MHz

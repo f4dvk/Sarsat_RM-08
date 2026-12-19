@@ -44,6 +44,23 @@ extern "C" const sstv_view_t *sstv_getView(void)
     return &view;
 }
 
+/* The picture read back from the flash (sstv_shots.c) has been put in the
+ * view buffer: the screen has to be told, or it keeps showing "EN ECOUTE"
+ * and the key did nothing visible until the next picture came (user,
+ * 19/12/2026). Resident as well: the screen calls it with no decoder. */
+#ifdef PLATFORM_RM08
+extern "C" void sstv_viewRestored(const char *mode, uint16_t srcH) __attribute__((section(".restext")));
+#endif
+extern "C" void sstv_viewRestored(const char *mode, uint16_t srcH)
+{
+    if((mode != NULL) && (mode[0] != '\0'))
+        snprintf(view.mode, sizeof(view.mode), "%s", mode);
+    view.srcHeight = srcH;
+    view.srcLine   = (srcH > 0) ? (uint16_t) (srcH - 1) : 0;
+    view.inProgress = false;
+    view.lines++;                       /* the screen redraws on this */
+}
+
 class SstvRx : public c_sstv_decoder
 {
 public:
@@ -58,6 +75,10 @@ public:
             bool inProgress = view.inProgress;
             bool done = decode_image_non_blocking(30, true, inProgress);
             view.inProgress = inProgress;
+            /* the copy kept in the flash is closed with the picture: a
+             * start on noise leaves the one stored alone (sstv_shots.c) */
+            if(done) sstv_shotEnd(end_reason() != end_false_start);
+            else if(before && !inProgress) sstv_shotEnd(true);
             if(!done && before && !inProgress && (view.srcHeight != 0))
             {
                 /* image given up (signal lost): keep a trace of it */
@@ -114,10 +135,13 @@ private:
                           uint16_t height, const char *mode) override
     {
         if((view.pix == NULL) || (width == 0) || (height == 0)) return;
+        /* the station has stopped: what follows is the receiver hiss, not
+         * the picture -- the row is left as it is (user, 19/12/2026) */
+        if(!line_in_sync()) return;
         /* the row as it was received goes to the flash first (sstv_shots.c):
          * the screen keeps only a reduced copy, and the application wants
          * the picture in full quality once it is whole (19/12/2026) */
-        sstv_shotRow(line, y, width, height, mode);
+        sstv_shotRow(line, y, width, height, mode, sync_count() >= 3);
         if(strncmp(view.mode, mode, sizeof(view.mode) - 1) != 0)
         {
             strncpy(view.mode, mode, sizeof(view.mode) - 1);

@@ -21,6 +21,8 @@
 #include "rtx/decoders.h"
 #include "protocols/DECODERS/declog.h"
 #include "protocols/DECODERS/sstv_view.h"
+#include "protocols/DECODERS/sstv_shots.h"
+#include "protocols/DECODERS/dec_mem.h"
 #include "ui/ui_icons_data.h"
 #include "ui/ui_aprs.h"
 #include "protocols/DECODERS/ismscan.h"
@@ -56,6 +58,9 @@ static rm08Dec_t *rdBegin(uint8_t view, bool header)
     if(header)
     {
         d->header = 1;
+        /* the 1 key cuts the speaker in every decoder (user, 19/12/2026) */
+        if(last_state.dec_mute)
+            snprintf(d->title, sizeof(d->title), "%s  MUET", rdTitle);
         snprintf(d->freq, sizeof(d->freq), "%s", rdFreq);
         d->live.rssi    = (int16_t) last_state.rssi;
         d->live.carrier = rtx_rxSquelchOpen() ? 1 : 0;
@@ -315,7 +320,13 @@ static const char *hdrEntry = NULL;   /* frequency being typed (#), shown instea
 
 static void drawHeader(const modeDef_t *m)
 {
-    th_statusBar(m->name, false);
+    if(last_state.dec_mute)
+    {
+        char t[24];
+        snprintf(t, sizeof(t), "%s  MUET", m->name);
+        th_statusBar(t, false);
+    }
+    else th_statusBar(m->name, false);
 
     /* HUD frame around the header (frequency, status, RSSI), in the mode
      * colour, like the VFO frequency box (user request 2026-11-19) */
@@ -778,12 +789,16 @@ static void drawSstv(ui_state_t *ui)
         return;
     }
 
+    /* a picture is kept in the flash: the key that brings it back is worth
+     * saying here, it was only on the screen that already showed one
+     * (user, 19/12/2026) */
+    bool kept = sstv_shotInfo(NULL);
     drawHeader(_ui_modeDef(DEC_SSTV));
     if(v->pix == NULL)
         th_textC(SCREEN_W / 2, 70, FONT_SIZE_8PT, th_alert, "Out of memory");
     else
         drawListening();
-    th_hint("Martin Scottie PD Robot", "OK");
+    th_hint(kept ? "OK: derniere image" : "Martin Scottie PD Robot", "OK");
     #ifdef PLATFORM_RM08
     {
         rdTitle = "SSTV";
@@ -791,7 +806,7 @@ static void drawSstv(ui_state_t *ui)
                                          : rdMessage("EN ECOUTE", th_text, true);
         d->live.rms = snap.rms;
         snprintf(d->status, sizeof(d->status), "%s", snap.status);
-        rdHint(d, "Martin Scottie PD Robot", "#:freq  EXIT");
+        rdHint(d, kept ? "OK: derniere image" : "Martin Scottie PD Robot", "#:freq  EXIT");
     }
     #endif
 }
@@ -894,9 +909,169 @@ static void drawIsmScan(ui_state_t *ui, const ismscan_t *sc)
  * Cross-mode history (the last frames, every decoder mixed)
  * --------------------------------------------------------------------- */
 
+/*
+ * A picture kept in the flash, looked at again from the history (its entry
+ * carries sub = SSTV_HIST_SUB): the reduced copy is built in the decoders'
+ * arena, which is free while no decoder runs, and given back as soon as
+ * another entry is selected or the card is left.
+ */
+static sstv_pix_t *histImg = NULL;
+
+#ifdef PLATFORM_RM08
+/* The panel draws the picture straight from the flash, row by row, with no
+ * buffer for the whole of it (the 40 KB of the arena are not free with the
+ * receiver in FM: "Image effacee" while the picture was there, user,
+ * 19/12/2026). Reading it takes 0.6 s: done twice -- the panel takes full
+ * colour rows from the second frame only -- then left alone as long as the
+ * rows stay on the panel. */
+static uint8_t  histDrawn = 0;      /* times the picture was drawn         */
+static uint32_t histDrawnTick = 0;  /* the entry it belongs to             */
+#endif
+
+static void histImgFree(void)
+{
+    dec_free(histImg);
+    histImg = NULL;
+    #ifdef PLATFORM_RM08
+    histDrawn = 0;
+    #endif
+}
+
+static const sstv_pix_t *histPicture(void)
+{
+    if(histImg != NULL) return histImg;
+    sstv_pix_t *b = (sstv_pix_t *) dec_alloc(SSTV_VIEW_W * SSTV_VIEW_H * sizeof(sstv_pix_t));
+    if(b != NULL)
+    {
+        if(sstv_shotInto(b)) { histImg = b; return histImg; }
+        dec_free(b);
+        return NULL;
+    }
+    /* no room: a decoder holds the arena. When it is the SSTV one, its own
+     * buffer does the job. */
+    {
+        const sstv_view_t *v = sstv_getView();
+        if((v != NULL) && (v->pix != NULL) && sstv_shotShow()) return v->pix;
+    }
+    return NULL;
+}
+
+static void drawHistImage(const declog_histItem_t *it, bool newest)
+{
+    sstv_shot_t s;
+    char info[40];
+    if(!sstv_shotInfo(&s))
+    {
+        s.mode[0] = '\0';
+        s.srcW = s.srcH = 0;
+    }
+    snprintf(info, sizeof(info), "%s  %u x %u", (s.mode[0] != '\0') ? s.mode : "SSTV",
+             (unsigned) s.srcW, (unsigned) s.srcH);
+
+    /* one picture is kept: only the latest entry still has its picture */
+    const char *why = newest ? "Image effacee" : "Remplacee par une plus recente";
+    char age[12];
+    histAge(it, age, sizeof(age));
+
+    #ifdef PLATFORM_RM08
+    if(newest && (s.srcW != 0))
+    {
+        /* first a frame that says it is loading -- reading the picture
+         * takes most of a second and the radio looked frozen (user,
+         * 19/12/2026) -- then the rows, sent to the panel as they are read:
+         * that frame has put the panel in the picture layout, so they go
+         * out in full colour at once and the flash is read a single time */
+        bool ok = true;
+        if(histDrawn == 0)
+            th_textC(SCREEN_W / 2, SCREEN_H / 2, FONT_SIZE_8PT, th_text, "Chargement...");
+        else if(histDrawn == 1)
+        {
+            static sstv_pix_t line[SSTV_VIEW_W];
+            for(uint16_t oy = 0; oy < SSTV_VIEW_H; oy++)
+            {
+                if(!sstv_shotLine(&s, oy, line)) { ok = false; break; }
+                gfx_drawRow565((int16_t) oy, line, SSTV_VIEW_W);
+            }
+        }
+        if(ok)
+        {
+            /* the title has 110 points: the mode goes beside it */
+            rdTitle = "IMAGE";
+            rm08Dec_t *d = rdBegin(0, false);
+            snprintf(d->freq, sizeof(d->freq), "%s", s.mode);
+            snprintf(d->status, sizeof(d->status), "%u x %u", (unsigned) s.srcW,
+                     (unsigned) s.srcH);
+            rdHint(d, age, "EXIT: retour");
+            rm08_fbMode = 5;
+            if(histDrawn < 2) histDrawn++;
+            histDrawnTick = it->e.tick;
+            return;
+        }
+    }
+    const sstv_pix_t *pix = NULL;
+    #else
+    const sstv_pix_t *pix = newest ? histPicture() : NULL;
+    #endif
+
+    if(pix == NULL)
+    {
+        histImgFree();
+        gfx_clearScreen();
+        th_setColor(th_modeColor(DEC_SSTV));
+        th_statusBar("IMAGE SSTV", false);
+        th_textC(SCREEN_W / 2, SCREEN_H / 2, FONT_SIZE_6PT, th_alert, why);
+        th_hint(age, "EXIT");
+        #ifdef PLATFORM_RM08
+        {
+            rdTitle = "IMAGE SSTV";
+            rm08Dec_t *d = rdMessage(why, th_alert, false);
+            snprintf(d->status, sizeof(d->status), "%s", info);
+            rdHint(d, age, "EXIT");
+        }
+        #endif
+        return;
+    }
+
+    point_t o = {0, 0};
+#ifdef PLATFORM_RD55
+    #ifdef PLATFORM_RM08
+    gfx_drawImage565Direct(o, SSTV_VIEW_W, SSTV_VIEW_H, pix, -1);
+    {
+        rdTitle = "IMAGE SSTV";
+        rm08Dec_t *d = rdBegin(0, false);
+        snprintf(d->status, sizeof(d->status), "%s", info);
+        rdHint(d, age, "EXIT: retour");
+        rm08_fbMode = 5;
+    }
+    #else
+    gfx_drawImage332Direct(o, SSTV_VIEW_W, SSTV_VIEW_H, pix, 14, -1);
+    th_chip(2, 2, 11, FONT_SIZE_6PT, th_panel, th_color(), info);
+    #endif
+#else
+    gfx_drawImage565(o, SSTV_VIEW_W, SSTV_VIEW_H, pix);
+    th_chip(2, 2, 11, FONT_SIZE_6PT, th_panel, th_color(), info);
+#endif
+}
+
 void _ui_drawHistory(ui_state_t *ui)
 {
     uint8_t n = declog_histCount();
+
+    #ifdef PLATFORM_RM08
+    /* the picture is on the panel: nothing is drawn again while it stays */
+    if(ui->hist_detail && (histDrawn >= 2))
+    {
+        static declog_histItem_t q;
+        if(declog_histAt(ui->hist_sel, &q) && (q.kind == DEC_SSTV) &&
+           (q.e.sub == SSTV_HIST_SUB) && (q.e.tick == histDrawnTick) &&
+           !gfx_rowDirectStale(SSTV_VIEW_H / 2))
+        {
+            rm08_fbMode = 5;
+            return;
+        }
+        histDrawn = 0;
+    }
+    #endif
 
     gfx_clearScreen();
     th_setColor(th_rgb(120, 180, 255));
@@ -927,6 +1102,17 @@ void _ui_drawHistory(ui_state_t *ui)
     if(ui->hist_detail)
     {
         if(!declog_histAt(ui->hist_sel, &it)) return;
+        if((it.kind == DEC_SSTV) && (it.e.sub == SSTV_HIST_SUB))
+        {
+            bool newest = true;
+            static declog_histItem_t o;     /* not on the stack of the screen */
+            for(uint8_t i = 0; i < ui->hist_sel; i++)
+                if(declog_histAt(i, &o) && (o.kind == DEC_SSTV) &&
+                   (o.e.sub == SSTV_HIST_SUB)) { newest = false; break; }
+            drawHistImage(&it, newest);
+            return;
+        }
+        histImgFree();                  /* another frame selected */
         char l[40], age[8];
         histAge(&it, age, sizeof(age));
         const char *mn = _ui_modeDef(it.kind)->name;
@@ -937,6 +1123,8 @@ void _ui_drawHistory(ui_state_t *ui)
         drawEntryDetail(&it.e, it.kind, l, "EXIT");
         return;
     }
+
+    histImgFree();                      /* back to the list */
 
     /* list: mode tag (its colour) + the title line, the selection on a band;
      * scrolled so that the selection stays in view (5 rows for 10 items) */

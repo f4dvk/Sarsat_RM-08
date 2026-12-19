@@ -98,6 +98,7 @@ class c_sstv_decoder
   uint32_t confirm_count;
   // Sarsat: a start on noise is given up early, another mode starting takes over
   uint16_t good_syncs = 0;        // line syncs at the right place since the start
+  uint32_t last_sync_sample = 0;  // sample of the last sync at the right place
   bool     start_checked = false; // the first lines have been judged
   uint8_t  alt_mode = 0;          // other mode whose line length was just seen
   uint8_t  alt_count = 0;         // times in a row
@@ -135,6 +136,24 @@ class c_sstv_decoder
   virtual void image_write_line(uint16_t line_rgb565[], uint16_t y, uint16_t width, uint16_t height, const char* mode_string) = 0;
   
   virtual void scope(uint16_t mag, int16_t freq)  {};
+
+  protected:
+
+  // Sarsat: true while the line being written still follows a sync pulse
+  // seen at the right place. When the station stops, the decoder goes on
+  // drawing the receiver hiss until the timeout runs out: that band of
+  // noise at the foot of every picture is what this leaves out (user,
+  // 19/12/2026). Three line intervals of slack, so a sync missed here and
+  // there on a weak signal still draws.
+  bool line_in_sync() const
+  {
+    const uint32_t own = modes[decode_mode].samples_per_line / m_scale;
+    return (sample_number - last_sync_sample) <= (3u * own);
+  }
+
+  // Sarsat: line syncs seen at the right place since the picture started --
+  // a start on noise hardly has any, a picture has one at nearly every line
+  uint16_t sync_count() const { return good_syncs; }
 
   public:
 

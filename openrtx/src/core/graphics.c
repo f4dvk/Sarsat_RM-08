@@ -345,6 +345,14 @@ static void directSend(int16_t row, int16_t x0, int16_t n)
     display_directRow((uint8_t) row, directLine, framebuffer);
 }
 
+/* a row drawn in full colour is no longer on the panel as it was sent (or
+ * was never sent): it has to be drawn again */
+bool gfx_rowDirectStale(int16_t y)
+{
+    if((y < 0) || (y >= gfx_scrH)) return false;
+    return display_directWanted((uint8_t) (y + offY), framebuffer, true);
+}
+
 void gfx_drawRow565(int16_t y, const uint16_t *pix, uint16_t n)
 {
     if((y < 0) || (y >= gfx_scrH)) return;

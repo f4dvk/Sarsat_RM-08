@@ -37,3 +37,6 @@ test_aprsdigi: test_aprsdigi.c $(DEC)/aprs_digi.c $(DEC)/aprs_parse.c
 test_sattlm: test_sattlm.c $(DEC)/dec_sattlm.c $(DEC)/sonde_demod.c $(DEC)/aprs_rx.c \
              $(DEC)/declog.c $(DEC)/dec_mem.c
 	$(CC) $(CFLAGS) -o $@ $^ -lm
+
+test_shots: test_shots.c $(DEC)/sstv_shots.c
+	$(CC) $(CFLAGS) -I$(R)/platform -o $@ $^ -lm

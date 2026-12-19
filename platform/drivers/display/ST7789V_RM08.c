@@ -1950,7 +1950,10 @@ static uint16_t decCard(uint16_t y0, uint16_t maxH, uint16_t pitch, bool shade, 
 static void decRssi(void)
 {
     char s[12];
-    snprintf(s, sizeof(s), "%d dBm", (int) dec.live.rssi);
+    /* no level to show (a picture looked at again from the history): blank,
+     * not "0 dBm" over the end of the status (user, 19/12/2026) */
+    if(dec.live.rssi == 0) s[0] = '\0';
+    else snprintf(s, sizeof(s), "%d dBm", (int) dec.live.rssi);
     uint16_t w = textW(decFont, s);
     if(w > rsW) w = rsW;
     fill(rsX, rsY, (uint16_t) (rsW - w), DEC_LH, C_BG);

@@ -1071,6 +1071,36 @@ int rd55_rxImgFinish(const rd55_rxImgHdr_t *hdr)
     return 0;
 }
 
+/* the reduced copy of the picture received, for the screen. Not right
+ * after the satellites: the flash of a radio of the family holds stock data
+ * at 0x07F000 - 0x082FFF (dump of 18/12/2026), and its code names 0x08EA00;
+ * 0x083000 - 0x08CFFF is blank in that dump. */
+#define RXT_START    0x083000u
+#define RXT_END      (RXT_START + RD55_RXTHUMB_SIZE)
+_Static_assert(RXT_START >= SAT_END,   "thumbnail overlaps the satellite table");
+_Static_assert(RXT_END   <= 0x08E000u, "thumbnail overlaps stock data");
+_Static_assert((RD55_RXTHUMB_SIZE % SECTOR) == 0, "thumbnail not sector aligned");
+
+int rd55_rxThumbErase(uint8_t sector)
+{
+    if(!flashOk || (sector >= (RD55_RXTHUMB_SIZE / SECTOR))) return -EACCES;
+    return (nvm_devErase(&rawFlash, RXT_START + (uint32_t) sector * SECTOR, SECTOR) < 0) ? -EIO : 0;
+}
+
+int rd55_rxThumbWrite(uint32_t off, const void *data, size_t len)
+{
+    if(!flashOk || (data == NULL) || (len == 0)) return -EACCES;
+    if((off > RD55_RXTHUMB_SIZE) || (len > (RD55_RXTHUMB_SIZE - off))) return -EACCES;
+    return (nvm_devWrite(&rawFlash, RXT_START + off, data, len) < 0) ? -EIO : 0;
+}
+
+int rd55_rxThumbRead(uint32_t off, void *data, size_t len)
+{
+    if(!flashOk || (data == NULL) || (len == 0)) return -EACCES;
+    if((off > RD55_RXTHUMB_SIZE) || (len > (RD55_RXTHUMB_SIZE - off))) return -EACCES;
+    return (nvm_devRead(&rawFlash, RXT_START + off, data, len) < 0) ? -EIO : 0;
+}
+
 int rd55_imgBegin(uint32_t len)
 {
     imgOpen = 0;

@@ -807,6 +807,7 @@ void c_sstv_decoder :: decode_sample(uint16_t sample, uint16_t &pixel_y, uint16_
         if( line_length > (99*modes[decode_mode].samples_per_line)/(100*m_scale) && line_length < (101*modes[decode_mode].samples_per_line)/(100*m_scale) )
         {
           sync_timeout = m_timeout; //reset timeout on each good sync pulse
+          last_sync_sample = sample_number;
           if(good_syncs < 0xFFFF) good_syncs++;
           alt_count = 0;
           const uint32_t samples_since_confirmed = sample_number-confirmed_sync_sample;

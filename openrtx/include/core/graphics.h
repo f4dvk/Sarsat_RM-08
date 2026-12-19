@@ -195,6 +195,7 @@ void gfx_drawRow565(int16_t y, const uint16_t *pix, uint16_t n);
  * except the row `skip` (-1: none) left to what is drawn there.
  */
 /* The same from an RGB565 picture (RM-08) */
+bool gfx_rowDirectStale(int16_t y);
 void gfx_drawImage565Direct(point_t pos, uint16_t w, uint16_t h, const uint16_t *pix,
                             int16_t skip);
 void gfx_drawImage332Direct(point_t pos, uint16_t w, uint16_t h, const uint8_t *pix,

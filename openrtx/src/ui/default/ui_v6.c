@@ -1475,7 +1475,7 @@ static void itemRange(uint8_t id, int32_t *lo, int32_t *hi, int32_t *step, bool 
         case V_BTPROBE: *hi = 5; break;
         case V_BT:      *hi = 1; break;
 #ifdef PLATFORM_RM08
-        case V_APRSVFO: *hi = 2; break;    /* RM-08: A, B */
+        case V_APRSVFO: *hi = 3; break;    /* RM-08: A, B, the hidden one */
         case V_DUALW:   *hi = 1; break;
         case V_BTMODE:  *hi = 2; break;
         case V_BTSPK:   *hi = 1; break;
@@ -1789,7 +1789,7 @@ static void itemFormat(uint8_t id, int32_t v, char *buf, size_t len)
 #ifdef PLATFORM_RM08
         case V_APRSVFO:
         {
-            static const char *const an[4] = {"OFF", "VFO A", "VFO B", "VFO C"};
+            static const char *const an[4] = {"OFF", "VFO A", "VFO B", "Ghost"};
             snprintf(buf, len, "%s", an[(v >= 0 && v <= 3) ? v : 0]);
             break;
         }

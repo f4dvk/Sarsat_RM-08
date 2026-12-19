@@ -1838,7 +1838,9 @@ static bool _ui_modeActivity(void)
     if(s != sar)  { sar = s;  act = true; }
     s = sstv_getView()->lines;
     if(s != sstv) { sstv = s; act = true; }
-    return act && (state.channel.mode == OPMODE_DECODER);
+    /* whatever the mode: a frame of the background APRS in FM lights the
+     * screen like one of a decoder mode (user, 19/12/2026) */
+    return act;
 }
 
 /* the screen the ADRASEC request came over: EXIT goes back to it when it
@@ -2326,6 +2328,47 @@ static void _ui_syncMem(bool *sync_rtx)
     }
 }
 
+#ifdef PLATFORM_RM08
+/*
+ * The VFO given to APRS (Channels -> AprsVFO) is locked on the APRS channel
+ * (memory 200) for as long as it is: put there at power-on and whenever it
+ * is found elsewhere, so the knob, the keypad, the frequency entry and
+ * VFO / MR cannot move it (user, 19/12/2026: it had to be validated again
+ * after each power-on to be on the APRS frequency). Free again with AprsVFO
+ * on another choice.
+ */
+static void aprsVfoLock(bool *sync_rtx)
+{
+    uint8_t a = state.settings.aprs_vfo;
+    if((a < 1) || (a > 2)) return;
+    uint8_t me = (uint8_t) (((state.settings.vfo_sel <= 2) ? state.settings.vfo_sel : 0) & 1u);
+    if((uint8_t) (a - 1) != me)
+    {
+        if((state.vfo_other.mr == 1) && (state.vfo_other.chan == RD55_APRS_POS)) return;
+        state.vfo_other.mr   = 1;
+        state.vfo_other.chan = RD55_APRS_POS;
+        *sync_rtx = true;
+        return;
+    }
+    uint8_t sc = state.ui_screen;
+    if((sc != MAIN_VFO) && (sc != MAIN_MEM) && (sc != MAIN_VFO_INPUT)) return;
+    if((sc == MAIN_MEM) && !state.bank_enabled && (state.channel_index == RD55_APRS_POS)) return;
+    /* the channel could not be read: not at every pass */
+    static long long failAt = -10000;
+    long long now = getTick();
+    if((now - failAt) < 2000) return;
+    if(sc != MAIN_MEM) state.vfo_channel = state.channel;
+    state.bank_enabled = false;
+    if((_ui_fsm_loadChannel(RD55_APRS_POS, sync_rtx) != -1) &&
+       (state.channel_index == RD55_APRS_POS))
+    {
+        state.ui_screen = MAIN_MEM;
+        state.chan_mem  = true;
+    }
+    else failAt = now;
+}
+#endif
+
 void ui_updateFSM(bool *sync_rtx)
 {
     // Check for events
@@ -2525,6 +2568,9 @@ void ui_updateFSM(bool *sync_rtx)
             }
         }
     }
+#ifdef PLATFORM_RM08
+    if(mrRestored) aprsVfoLock(sync_rtx);
+#endif
     _ui_syncMem(sync_rtx);
 
     // Check if battery has enough charge to operate.
@@ -2920,6 +2966,14 @@ void ui_updateFSM(bool *sync_rtx)
                     ui_state.dec_cursor = ui_state.dec_kind;
                     state.ui_screen = MODES_LAUNCHER;
                 }
+                else if((msg.keys & KEY_1) && !msg.long_press)
+                {
+                    /* the speaker, cut or back: a decoder is read, the
+                     * noise it listens to need not be heard (user,
+                     * 19/12/2026) */
+                    state.dec_mute = !state.dec_mute;
+                    *sync_rtx = true;
+                }
                 else if((msg.keys & KEY_5) && !msg.long_press)
                 {
                     ui_state.dec_view = (ui_state.dec_view == 1) ? 0 : 1;
@@ -3038,6 +3092,11 @@ void ui_updateFSM(bool *sync_rtx)
                 {
                     ui_state.dec_cursor = DEC_SARSAT;
                     state.ui_screen = MODES_LAUNCHER;
+                }
+                else if((msg.keys & KEY_1) && !msg.long_press)
+                {
+                    state.dec_mute = !state.dec_mute;   /* the speaker */
+                    *sync_rtx = true;
                 }
                 else if(msg.keys & KEY_5)
                 {

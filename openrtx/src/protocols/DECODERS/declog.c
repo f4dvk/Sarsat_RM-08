@@ -190,6 +190,23 @@ void declog_attach(uint8_t kind)
     pthread_mutex_unlock(&mtx);
 }
 
+/* The stored entries of this decoder are dropped, the log stays open and
+ * keeps its kind: what was heard before does not belong to what is listened
+ * to now. The APRS frames of the ground network were shown under a
+ * satellite followed, as if it had brought them (user, 19/12/2026). */
+void declog_drop(uint8_t kind)
+{
+    pthread_mutex_lock(&mtx);
+    if(log_.kind == kind)
+    {
+        bool act = log_.active;
+        memset(&log_, 0, sizeof(log_));
+        log_.kind   = kind;
+        log_.active = act;
+    }
+    pthread_mutex_unlock(&mtx);
+}
+
 uint8_t declog_kind(void)
 {
     return log_.kind;

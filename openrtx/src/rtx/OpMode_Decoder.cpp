@@ -15,6 +15,7 @@
 #include "rtx/decoders.h"
 #include "rtx/rtx.h"
 #include "protocols/DECODERS/declog.h"
+#include "protocols/DECODERS/sstv_view.h"
 #include <stdlib.h>
 #include <string.h>
 
@@ -406,8 +407,16 @@ void OpMode_Decoder::update(rtxStatus_t *const status, const bool newCfg)
         rfSqlOpen = rtx_squelchCheck(status->sqlLevel, rfSqlOpen);
 
         // Monitor: the speaker stays on the receiver, the knob sets the level
-        // (muted while the ISM scan sweeps, like a scanner)
-        if((spkOpen == false) && !(scanOn && !dwelling))
+        // (muted while the ISM scan sweeps, like a scanner).
+        // The speaker is cut with the 1 key, in every decoder (user,
+        // 19/12/2026): a decoder is read, not listened to.
+        bool wantSpk = !(scanOn && !dwelling) && (status->afMute == 0);
+        if(spkOpen && !wantSpk)
+        {
+            audioPath_release(spkPath);
+            spkOpen = false;
+        }
+        if((spkOpen == false) && wantSpk)
         {
             spkPath = audioPath_request(SOURCE_RTX, SINK_SPK, PRIO_RX);
             if(spkPath > 0) spkOpen = true;

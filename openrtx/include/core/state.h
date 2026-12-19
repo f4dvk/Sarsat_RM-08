@@ -36,6 +36,7 @@ typedef struct {
     uint8_t decoder;              // decoder mode to run (enum decoderKind)
     bool    ism_scan;             // ISM mode: 433 MHz band scan running
     bool    monitor;              // Side key MONITOR: squelch held open
+    bool    dec_mute;             // Decoders: speaker cut with the 1 key
     bool    dmr_test;             // DMR RX test screen: VFO received in DMR
     bool    chan_mem;             // the channel is a codeplug one (MEM screen last)
     uint32_t dmr_dst;             // DMR in use: TX destination (TG or private ID)
@@ -97,6 +98,7 @@ static inline uint8_t dmr_chanMode(const channel_t *ch)
 freq_t rm08_otherRx(void);      /* ui.c: the other VFO as its block shows it */
 /* the same channel (its tones too), NULL when it is not FM */
 const channel_t *rm08_otherCh(void);
+uint32_t cps_rd55_aprsRxFreq(void);     /* the APRS channel (memory 200) */
 static inline freq_t rm08_aprsVfoFreq(const state_t *s, bool *isActive)
 {
     if(isActive) *isActive = false;
@@ -104,6 +106,20 @@ static inline freq_t rm08_aprsVfoFreq(const state_t *s, bool *isActive)
     /* RM-08: A or B; the other one is vfo_other, on its memory channel
      * when it is on one (ui.c) */
     {
+        /* 3 = "Ghost": a third VFO that is not on the screen, kept on the
+         * frequency of the APRS channel by the second receiver; A and B are both free and
+         * both watched (user, 19/12/2026) */
+        if(a == 3)
+        {
+            freq_t g = cps_rd55_aprsRxFreq();
+            if(g == 0) g = 144800000u;
+            if(s->channel.rx_frequency == g)
+            {
+                if(isActive) *isActive = true;
+                return 0;
+            }
+            return g;
+        }
         if((a < 1) || (a > 2)) return 0;
         uint8_t me = (uint8_t) (((s->settings.vfo_sel <= 2) ? s->settings.vfo_sel : 0) & 1u);
         if((uint8_t) (a - 1) == me) { if(isActive) *isActive = true; return 0; }

@@ -591,6 +591,10 @@ static void trackStart(uint8_t idx, bool *sync_rtx)
     hAos     = 0;
     pk       = 0;
     heardClear();
+    /* the APRS frames heard on the ground (background decoding on 144.800)
+     * must not be shown as if the satellite had brought them: the log
+     * starts empty for the pass (user, 19/12/2026) */
+    declog_drop(DEC_APRS);
     tracking = true;
     if((trNtx == 0) || !rxBand(trTx[trSel].downHz)) return;     /* nothing to receive */
     if(!state.sat_on)
@@ -605,6 +609,9 @@ static void trackStart(uint8_t idx, bool *sync_rtx)
 static void trackStop(bool *sync_rtx)
 {
     if(decOn) decStop(sync_rtx);
+    /* the other way round: what the satellite brought does not belong to
+     * the list of the ground network either */
+    declog_drop(DEC_APRS);
     if(state.sat_on)
     {
         state.channel = state.sat_prev;

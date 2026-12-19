@@ -78,6 +78,7 @@ typedef struct
     uint32_t utc;                   /* UTC seconds, 0 unknown             */
     uint32_t rows;                  /* rows written (missing ones black)  */
     char     mode[16];              /* "Martin M1"                        */
+    uint32_t thumb;                 /* RD55_RXTHUMB_MAGIC: the reduced copy is there */
 }
 rd55_rxImgHdr_t;
 
@@ -93,6 +94,16 @@ int32_t rd55_rxImgErase(uint32_t upTo, bool restart);
 int rd55_rxImgWrite(uint32_t off, const void *data, size_t len);
 /* The header, once the picture is whole. */
 int rd55_rxImgFinish(const rd55_rxImgHdr_t *hdr);
+
+/* A reduced copy of it, 160 x 128 points RGB565 from the top, for the
+ * screen: half the bytes to read back on the slow bus (19/12/2026). The
+ * header says it is there (`thumb` == RD55_RXTHUMB_MAGIC). -ENOTSUP where
+ * the flash has no room for it. */
+#define RD55_RXTHUMB_MAGIC  0x424D4854u         /* "THMB" */
+#define RD55_RXTHUMB_SIZE   (160u * 128u * 2u)  /* ten sectors */
+int rd55_rxThumbErase(uint8_t sector);          /* 0..9 */
+int rd55_rxThumbWrite(uint32_t off, const void *data, size_t len);
+int rd55_rxThumbRead(uint32_t off, void *data, size_t len);
 
 /*
  * RM-08: area of the SSB patch of the SI4732 (16 KB, si4732_RM08.c keeps

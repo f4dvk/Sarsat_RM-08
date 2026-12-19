@@ -91,6 +91,10 @@ void     declog_begin(uint8_t kind);
 /* Like declog_begin() but keeps the stored entries when the log already
  * belongs to that decoder (background APRS, then the APRS mode). */
 void     declog_attach(uint8_t kind);
+/* Drops the stored entries when the log is that decoder's, and keeps it
+ * open: what was heard before is not what is listened to now (the ground
+ * APRS network, then a satellite). */
+void     declog_drop(uint8_t kind);
 /* Kind of the stored entries (enum decoderKind) */
 uint8_t  declog_kind(void);
 void     declog_end(void);

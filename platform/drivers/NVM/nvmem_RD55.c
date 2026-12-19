@@ -984,6 +984,13 @@ int rd55_rxImgFinish(const rd55_rxImgHdr_t *hdr)
     return 0;
 }
 
+/* no room for the reduced copy in this flash: the picture itself is read */
+int rd55_rxThumbErase(uint8_t sector) { (void) sector; return -ENOTSUP; }
+int rd55_rxThumbWrite(uint32_t off, const void *data, size_t len)
+{ (void) off; (void) data; (void) len; return -ENOTSUP; }
+int rd55_rxThumbRead(uint32_t off, void *data, size_t len)
+{ (void) off; (void) data; (void) len; return -ENOTSUP; }
+
 int rd55_imgBegin(uint32_t len)
 {
     imgOpen = 0;
