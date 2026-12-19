@@ -1137,15 +1137,30 @@ static void drawVfo(uint8_t i)
         s[0] = v->pwr; s[1] = '\0';
         labelValue(x, (uint16_t) (y + 46), "PWR", s, C_AMBER, bg);
 
+        /* second line: the mode and the shift, then the channel. The name
+         * of a channel comes first: FM, the usual mode, is left out, and if
+         * the name still does not fit, the number of the channel goes
+         * (user, 19/12/2026: the name was cut on the VFO in use) */
         x = 16;
-        snprintf(s, sizeof(s), "%s %s", m, sh);
-        w = textW(&UbuntuRegular9pt7b, s);
-        drawText(x, (uint16_t) (y + 62), w, 16, &UbuntuRegular9pt7b, 13, s, C_TEXT, bg);
-        x = (uint16_t) (x + w + 8);
         uint16_t lim = MAIN_W - 90;                 /* the level in dBm sits right of it */
+        if(v->mode == 0) snprintf(s, sizeof(s), "%s", sh);
+        else             snprintf(s, sizeof(s), "%s %s", m, sh);
+        if(s[0] != '\0')
+        {
+            w = textW(&UbuntuRegular9pt7b, s);
+            if((uint16_t) (x + w) > lim) w = (uint16_t) (lim - x);
+            drawText(x, (uint16_t) (y + 62), w, 16, &UbuntuRegular9pt7b, 13, s, C_TEXT, bg);
+            x = (uint16_t) (x + w + 8);
+        }
         if(x < lim)
+        {
+            const char *txt = mem;
+            if((v->mr != 0) && (v->name[0] != '\0') &&
+               (textW(&UbuntuRegular9pt7b, mem) > (uint16_t) (lim - x)))
+                txt = v->name;
             drawText(x, (uint16_t) (y + 62), (uint16_t) (lim - x), 16, &UbuntuRegular9pt7b, 13,
-                     mem, C_CYAN, bg);
+                     txt, C_CYAN, bg);
+        }
     }
     else
     {
@@ -2890,7 +2905,11 @@ static uint32_t      shownSatBar, shownSatRead;
 static uint8_t       shownSatView = 0xFF;
 /* the satellite screen runs from the RAM overlay of the satellites
  * (overlay_RM08.h), loaded while it is open; not in the fast flash */
-#define OV_SAT __attribute__((noinline, section(".ov_sat")))
+/* the satellite screen runs from the flash since 19/12/2026 (the decoders
+ * keep the whole RAM area: a decoder may run under a satellite followed).
+ * Its own section, placed in the slow half of the flash by the linker
+ * script: it is drawn once a second, and the fast half is full. */
+#define OV_SAT __attribute__((noinline, section(".sattext")))
 
 static uint8_t      *satMask = NULL;        /* the pass, a bit a pixel of the plot */
 static int16_t       satHx[RM08_SAT_HEARD], satHy[RM08_SAT_HEARD];
@@ -3456,7 +3475,7 @@ static void renderRows(uint8_t startRow, uint8_t endRow, void *fb)
     if(kind == 9)
     {
         /* its code is in the RAM area only while the screen holds it */
-        if(rm08_ovIs(RM08_OV_SAT)) drawSat(full);
+        drawSat(full);          /* its code is in the flash (19/12/2026) */
         lcdDeselect();
         return;
     }

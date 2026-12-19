@@ -25,7 +25,8 @@ extern "C" {
 enum
 {
     RM08_OV_NONE = 0,
-    RM08_OV_SAT,       /* Modes -> Satellites: SGP4 (satorbit.c), sky plot  */
+    RM08_OV_SAT,       /* kept for the numbering: the satellites run from   */
+                       /* the flash since 19/12/2026 (no group any more)    */
     RM08_OV_HF,        /* HF screen decoders: FT8, CW, RTTY, their spectrum */
     RM08_OV_SSTV,
     RM08_OV_POCSAG,    /* POCSAG, FLEX                                      */

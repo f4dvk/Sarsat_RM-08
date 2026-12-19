@@ -125,6 +125,7 @@ static const modeDef_t modeDefs[DEC_COUNT] =
     [DEC_ISM]    = {"ISM 433", "remotes, sensors",  MHZ(433.05), MHZ(434.79), MHZ(433.920)},
     [DEC_MARINE] = {"MARINE",  "AIS  DSC  ATIS",    MHZ(156.0), MHZ(162.1), MHZ(161.975)},
     [DEC_ACARS]  = {"ACARS",   "air datalink",      MHZ(129.0), MHZ(137.0), MHZ(131.725)},
+    [DEC_SATTLM] = {"TLM SAT", "AX.25 9k6 4k8 1k2", MHZ(135.0), MHZ(470.0), MHZ(437.000)},
 };
 
 const modeDef_t *_ui_modeDef(uint8_t kind)
@@ -265,10 +266,12 @@ void _ui_drawLauncher(ui_state_t *ui)
 {
     static const uint32_t *const ia[DEC_COUNT] = { icon_sarsat_a, icon_aprs_a, icon_pocsag_a,
                                                    icon_sonde_a, icon_sstv_a, icon_ism_a,
-                                                   icon_radio_a, icon_acars_a };
+                                                   icon_radio_a, icon_acars_a,
+                                                   icon_sattlm_a };
     static const uint32_t *const ib[DEC_COUNT] = { icon_sarsat_b, icon_aprs_b, icon_pocsag_b,
                                                    icon_sonde_b, icon_sstv_b, icon_ism_b,
-                                                   icon_radio_b, icon_acars_b };
+                                                   icon_radio_b, icon_acars_b,
+                                                   icon_sattlm_b };
     gfx_clearScreen();
     bool onHist = (ui->dec_cursor >= DEC_COUNT);
     th_setColor(onHist ? th_rgb(120, 180, 255) : th_modeColor(ui->dec_cursor));
@@ -738,7 +741,7 @@ static void drawSstv(ui_state_t *ui)
                 d->sweep = 1;
                 d->gain  = (uint8_t) (((uint32_t) (v->srcLine + 1) * 100u) / v->srcHeight);
             }
-            rdHint(d, "#: frequence", "EXIT");
+            rdHint(d, "OK: derniere image", "#:freq  EXIT");
             rm08_fbMode = 5;
         }
         if(v->inProgress && (v->srcHeight != 0))
@@ -780,7 +783,7 @@ static void drawSstv(ui_state_t *ui)
         th_textC(SCREEN_W / 2, 70, FONT_SIZE_8PT, th_alert, "Out of memory");
     else
         drawListening();
-    th_hint("Martin Scottie PD Robot", "EXIT");
+    th_hint("Martin Scottie PD Robot", "OK");
     #ifdef PLATFORM_RM08
     {
         rdTitle = "SSTV";

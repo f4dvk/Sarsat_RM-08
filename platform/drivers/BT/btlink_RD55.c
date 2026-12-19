@@ -27,6 +27,7 @@ extern bool hf_linkState(uint8_t *dec, uint8_t *md, uint32_t *hz);     /* ui_hf.
 #include "interfaces/delays.h"
 #include "protocols/DECODERS/declog.h"
 #include "protocols/DECODERS/sstv_view.h"
+#include "protocols/DECODERS/sstv_shots.h"
 #include "protocols/DECODERS/sstv_tx.h"
 
 #define FRAME_MAX   (4 + 4 + BTLINK_MAX_DATA + 2)
@@ -682,6 +683,56 @@ static void handle(uint8_t type, uint8_t seq, const uint8_t *p, uint8_t len)
             }
             #endif
             reply(type, seq, frame + 4, 1 + SSTV_VIEW_W);
+            break;
+        }
+
+        case BTL_SHOTINFO:
+        {
+            /* the picture kept in the flash, at the size it was received */
+            sstv_shot_t sh;
+            uint8_t ir[31];
+            memset(ir, 0, sizeof(ir));
+            bool have = sstv_shotInfo(&sh);
+            const sstv_view_t *v = sstv_getView();
+            ir[0] = have ? 2 : (((v != NULL) && v->inProgress) ? 1 : 0);
+            if(have)
+            {
+                ir[1] = (uint8_t) sh.w;    ir[2] = (uint8_t) (sh.w >> 8);
+                ir[3] = (uint8_t) sh.h;    ir[4] = (uint8_t) (sh.h >> 8);
+                ir[5] = 0;                                  /* RGB565 LE */
+                ir[6] = (uint8_t) sh.srcW; ir[7] = (uint8_t) (sh.srcW >> 8);
+                ir[8] = (uint8_t) sh.srcH; ir[9] = (uint8_t) (sh.srcH >> 8);
+                uint32_t rows = (sh.rows > 0xFFFF) ? 0xFFFF : sh.rows;
+                ir[10] = (uint8_t) rows;   ir[11] = (uint8_t) (rows >> 8);
+                wr32(ir + 12, sh.utc);
+                strncpy((char *) (ir + 16), sh.mode, 14);
+            }
+            reply(type, seq, ir, 31);
+            break;
+        }
+
+        case BTL_SHOTREAD:
+        {
+            uint32_t off = (len >= 4) ? ((uint32_t) p[0] | ((uint32_t) p[1] << 8) |
+                                         ((uint32_t) p[2] << 16) | ((uint32_t) p[3] << 24)) : 0;
+            sstv_shot_t sh;
+            uint32_t total = 0;
+            if(sstv_shotInfo(&sh)) total = (uint32_t) sh.w * sh.h * 2u;
+            if((len < 4) || (total == 0) || (off >= total))
+            {
+                memcpy(frame + 4, p, 4);
+                reply(type, seq, frame + 4, 4);             /* nothing there */
+                break;
+            }
+            uint32_t n = total - off;
+            if(n > 184u) n = 184u;
+            memcpy(frame + 4, p, 4);
+            if(sstv_shotRead(off, frame + 8, n) != 0)
+            {
+                reply(type, seq, frame + 4, 4);
+                break;
+            }
+            reply(type, seq, frame + 4, (uint8_t) (4 + n));
             break;
         }
 

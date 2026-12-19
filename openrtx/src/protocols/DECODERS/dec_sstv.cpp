@@ -14,6 +14,7 @@
 #include "protocols/DECODERS/declog.h"
 #include "protocols/DECODERS/sstv_decoder.h"
 #include "protocols/DECODERS/sstv_view.h"
+#include "protocols/DECODERS/sstv_shots.h"
 #include "protocols/DECODERS/dec_mem.h"
 #include <new>
 
@@ -113,6 +114,10 @@ private:
                           uint16_t height, const char *mode) override
     {
         if((view.pix == NULL) || (width == 0) || (height == 0)) return;
+        /* the row as it was received goes to the flash first (sstv_shots.c):
+         * the screen keeps only a reduced copy, and the application wants
+         * the picture in full quality once it is whole (19/12/2026) */
+        sstv_shotRow(line, y, width, height, mode);
         if(strncmp(view.mode, mode, sizeof(view.mode) - 1) != 0)
         {
             strncpy(view.mode, mode, sizeof(view.mode) - 1);

@@ -56,6 +56,8 @@
 #include "rtx/rtx.h"
 #include "drivers/display/display_RM08.h"
 #include "protocols/DECODERS/declog.h"
+#include "rtx/decoders.h"
+#include "protocols/DECODERS/decoder.h"
 #include "overlay_RM08.h"
 
 extern volatile uint8_t rm08_fbMode;
@@ -110,6 +112,15 @@ static sat_sgp4_t trS;
 static int8_t     trInit;
 static satt_tx_t  trTx[SATT_TX];
 static uint8_t    trNtx, trSel;
+/*
+ * Decoder under the satellite: the pass is followed as usual (Doppler, fine
+ * steps), and the decoder of the transmitter chosen runs at the same time,
+ * its view in place of the sky plot -- the band at the top keeps the name of
+ * the satellite and the frequency corrected, the rest of the landscape
+ * screen belongs to the decoder (user, 19/12/2026). It needs the orbit code
+ * in the flash, out of the RAM area the decoders share (overlay_RM08.h).
+ */
+static uint8_t    decOn = 0;        /* 1: the decoder has the screen        */
 static int32_t    corrHz  = 0;
 static bool       doppler = true;
 static bool       canTx   = false;
@@ -471,7 +482,7 @@ static void applyTx(bool *sync_rtx)
     dopplerNow();
     canTx = (t->upHz != 0) && txBand(wantTx);
     channel_t *c = &state.channel;
-    c->mode         = OPMODE_FM;
+    c->mode         = decOn ? OPMODE_DECODER : OPMODE_FM;
     c->am           = 0;
     c->discri       = 0;
     c->bandwidth    = (t->flags & SATT_F_NARROW) ? BW_12_5 : BW_25;
@@ -485,6 +496,79 @@ static void applyTx(bool *sync_rtx)
     c->fm.txTone    = (t->ctcss != 0) ? ctcssIndex(t->ctcss) : 0;
     state.txDisable = !canTx;
     *sync_rtx       = true;
+}
+
+/*
+ * The decoder of the transmitter chosen: the one the application put in the
+ * table (SATT_F_DEC), or, with an older table, the one its mode calls for.
+ * 0xFF: nothing to decode on this transmitter.
+ */
+static void toFm(bool *sync_rtx);           /* defined below */
+
+static uint16_t decBaud = 0;        /* rate asked of the telemetry decoder */
+
+static uint8_t decKindOf(const satt_tx_t *t)
+{
+    decBaud = 0;
+    switch(satt_dec(t))
+    {
+        case SATT_DEC_APRS:   return DEC_APRS;
+        case SATT_DEC_SSTV:   return DEC_SSTV;
+        case SATT_DEC_CW:     return 0xFF;    /* only on the HF screen */
+        case SATT_DEC_TLM9K6: decBaud = 9600; return DEC_SATTLM;
+        case SATT_DEC_TLM4K8: decBaud = 4800; return DEC_SATTLM;
+        case SATT_DEC_TLM1K2: decBaud = 1200; return DEC_SATTLM;
+        case SATT_DEC_OTHER:  return 0xFF;    /* BPSK, GMSK, LoRa: not here */
+        default:              break;
+    }
+    /* table of an older application: by the mode. The telemetry of these
+     * satellites is AFSK 1200 AX.25 as well, which the APRS decoder reads. */
+    if((t->mode == SATT_M_APRS) || (t->mode == SATT_M_DATA)) return DEC_APRS;
+    return 0xFF;
+}
+
+static void decStart(bool *sync_rtx)
+{
+    if(decOn || !tracking) return;
+    uint8_t kind = decKindOf(&trTx[trSel]);
+    if(kind == 0xFF)
+    {
+        /* nothing to decode on the transmitter in use (the voice repeater,
+         * for instance): the radio moves to the telemetry beacon of the
+         * satellite, when the table holds one it can receive -- that is the
+         * frequency the decoder wants (user, 19/12/2026) */
+        for(uint8_t k = 1; k < trNtx; k++)
+        {
+            uint8_t j = (uint8_t) ((trSel + k) % trNtx);
+            if(!rxBand(trTx[j].downHz))       continue;
+            if(decKindOf(&trTx[j]) == 0xFF)   continue;
+            trSel  = j;
+            corrHz = 0;
+            heardClear();
+            applyTx(sync_rtx);
+            kind = decKindOf(&trTx[trSel]);
+            break;
+        }
+        if(kind == 0xFF) return;
+    }
+    if(kind == DEC_SATTLM) dec_sattlm_setBaud(decBaud);
+    /* _ui_openMode() sets the mode, the decoder and its screen: the screen
+     * goes back to the satellites at once, which keeps sat_tick() running --
+     * the Doppler has to go on while the decoder reads (user, 19/12/2026) */
+    _ui_openMode(kind, sync_rtx);
+    state.ui_screen = MAIN_SAT;
+    decOn           = 1;
+    applyTx(sync_rtx);              /* the frequency of the pass, not the mode's */
+}
+
+static void decStop(bool *sync_rtx)
+{
+    if(!decOn) return;
+    decOn = 0;
+    _ui_closeMode(sync_rtx);
+    state.ui_screen = MAIN_SAT;
+    toFm(sync_rtx);
+    if(tracking) applyTx(sync_rtx);
 }
 
 static void trackStart(uint8_t idx, bool *sync_rtx)
@@ -520,6 +604,7 @@ static void trackStart(uint8_t idx, bool *sync_rtx)
 
 static void trackStop(bool *sync_rtx)
 {
+    if(decOn) decStop(sync_rtx);
     if(state.sat_on)
     {
         state.channel = state.sat_prev;
@@ -589,6 +674,7 @@ bool sat_aprsWanted(void)
  * channel is given back by satClose(), as after a satellite followed */
 static void toFm(bool *sync_rtx)
 {
+    if(decOn) return;               /* the decoder has the mode */
     if(state.channel.mode == OPMODE_FM) return;
     if(!state.sat_on)
     {
@@ -608,10 +694,9 @@ void sat_open(ui_state_t *ui, bool *sync_rtx)
     obsAt           = -100000;
     state.txDisable = true;
     state.ui_screen = MAIN_SAT;
-    /* SGP4 and the sky plot run from the RAM area of the decoders
-     * (overlay_RM08.h): a decoder that runs is stopped -- the radio in FM
-     * while the screen is open -- and their code is loaded by sat_tick once
-     * it has */
+    /* SGP4 and the sky plot run from the flash (19/12/2026): a decoder may
+     * run while a satellite is tracked, which is what the Doppler correction
+     * needs. The screen no longer waits for the RAM area. */
     ovReady = rm08_ovSatTry();
     toFm(sync_rtx);
     *sync_rtx = true;
@@ -701,8 +786,20 @@ void sat_key(ui_state_t *ui, kbd_msg_t msg, bool *sync_rtx)
 
     if(tracking)
     {
-        if(msg.keys & KEY_ESC) { trackStop(sync_rtx); return; }
+        if(msg.keys & KEY_ESC)
+        {
+            /* the decoder first, the tracking next */
+            if(decOn) decStop(sync_rtx);
+            else      trackStop(sync_rtx);
+            return;
+        }
         if(msg.long_press) return;
+        if(msg.keys & KEY_2)
+        {
+            if(decOn) decStop(sync_rtx);
+            else      decStart(sync_rtx);
+            return;
+        }
         if((msg.keys & (KEY_UP | KEY_DOWN)) && (trNtx > 1) && state.sat_on)
         {
             /* the other transmitters the radio can receive */
@@ -714,7 +811,14 @@ void sat_key(ui_state_t *ui, kbd_msg_t msg, bool *sync_rtx)
             }
             corrHz = 0;
             heardClear();                   /* heard on the other frequency */
-            applyTx(sync_rtx);
+            if(decOn)
+            {
+                /* the decoder of the new transmitter, or none */
+                decStop(sync_rtx);
+                applyTx(sync_rtx);
+                decStart(sync_rtx);
+            }
+            else applyTx(sync_rtx);
         }
         else if(msg.keys & (KEY_LEFT | KEY_RIGHT))
         {
@@ -841,7 +945,8 @@ static void drawList(double now)
         scr.statusColor = (ageD > 14) ? 0xFDA0 : 0x94B2;
     }
     snprintf(scr.hint1, sizeof(scr.hint1), "Haut/Bas choix   MENU suivre   EXIT");
-    snprintf(scr.hint2, sizeof(scr.hint2), "Donnees : appli, onglet Satellites");
+    snprintf(scr.hint2, sizeof(scr.hint2), "Passages de plus de %d deg seulement",
+             (int) SAT_MIN_EL);
 
     if(nItems == 0) { scr.nrows = 0; scr.sel = 0xFF; return; }
     sortItems(now);
@@ -1009,7 +1114,7 @@ static void drawTrack(double now)
 
     levelNow();
     snprintf(scr.hint1, sizeof(scr.hint1), "Haut/Bas emetteur   </> corr.   0 RAZ");
-    snprintf(scr.hint2, sizeof(scr.hint2), "1 Doppler   PTT emission   EXIT liste");
+    snprintf(scr.hint2, sizeof(scr.hint2), "1 Doppler   2 decodeur   PTT em.   EXIT");
 }
 
 bool sat_isOpen(void)
@@ -1019,7 +1124,6 @@ bool sat_isOpen(void)
 
 void sat_draw(ui_state_t *ui)
 {
-    (void) ui;
     gfx_clearScreen();
     if(!ovReady)
     {
@@ -1027,6 +1131,37 @@ void sat_draw(ui_state_t *ui)
         rm08_fbMode = 0;
         point_t p = { 0, SCREEN_H / 2 };
         gfx_print(p, FONT_SIZE_8PT, TEXT_ALIGN_CENTER, color_white, "Satellites...");
+        return;
+    }
+    /*
+     * Decoder under the satellite: its own view fills the landscape screen
+     * (the sky plot is left out, the decoder gets the room), and the band at
+     * the top is given the name of the satellite, the frequency corrected
+     * for the Doppler and the look angles -- refreshed at every tick, like
+     * the frequency itself (user, 19/12/2026).
+     */
+    if(decOn && tracking && (trIdx < nItems))
+    {
+        _ui_drawDecoder(ui);
+        rm08Dec_t *d = rm08_decBuf();
+        snprintf(d->title, sizeof(d->title), "%.11s", items[trIdx].h.name);
+        d->header = 1;
+        snprintf(d->freq, sizeof(d->freq), "%lu.%04lu",
+                 (unsigned long) (wantRx / 1000000u),
+                 (unsigned long) ((wantRx % 1000000u) / 100u));
+        const char *dn = (state.decoder == DEC_SSTV) ? "SSTV" :
+                         ((state.decoder == DEC_APRS) ? "APRS" :
+                         ((state.decoder == DEC_SATTLM) ? "TLM" : "DEC"));
+        int32_t dop = (int32_t) wantRx - (int32_t) trTx[trSel].downHz;
+        char off[12];
+        snprintf(off, sizeof(off), "%c%ld.%01ld kHz", (dop < 0) ? '-' : '+',
+                 (long) (labs(dop) / 1000), (long) ((labs(dop) % 1000) / 100));
+        if(trLookOk)
+            snprintf(d->status, sizeof(d->status), "%s  El %d  Az %d  %s", dn,
+                     (int) (trLook.elDeg + ((trLook.elDeg < 0.0) ? -0.5 : 0.5)),
+                     (int) (trLook.azDeg + 0.5), doppler ? off : "sans Doppler");
+        else
+            snprintf(d->status, sizeof(d->status), "%s  position inconnue", dn);
         return;
     }
     rm08_fbMode = 7;

@@ -64,6 +64,34 @@ enum
 };
 
 #define SATT_F_NARROW   0x01    /* 12.5 kHz channel, else 25 kHz          */
+/*
+ * The decoder the application chose for this transmitter (tab Satellites,
+ * one per transmitter): bits 1-3 of the flags. An older application left
+ * these bits at zero, and the mode is then used instead (ui_sat.c).
+ *   0 none
+ *   1 APRS      AFSK 1200 Bd AX.25 (positions and telemetry)
+ *   2 SSTV
+ *   3 CW        beacon
+ *   4 TLM 9k6   AX.25 over FSK 9600 Bd G3RUH: most cubesats
+ *   5 TLM 4k8   AX.25 over GFSK 4800 Bd
+ *   6 TLM 1k2   AX.25 over baseband FSK 1200 Bd (not Bell-202 tones)
+ *   7 none of this radio's business (BPSK of the FUNcubes, GMSK, LoRa:
+ *     they need SSB or a wider path than the FM detector gives)
+ */
+#define SATT_F_DEC      0x0E
+#define SATT_F_DEC_SH   1
+
+enum
+{
+    SATT_DEC_NONE = 0,
+    SATT_DEC_APRS,
+    SATT_DEC_SSTV,
+    SATT_DEC_CW,
+    SATT_DEC_TLM9K6,
+    SATT_DEC_TLM4K8,
+    SATT_DEC_TLM1K2,
+    SATT_DEC_OTHER
+};
 
 typedef struct
 {
@@ -94,6 +122,12 @@ uint32_t satt_gen(void);
  * false when it cannot be read */
 bool     satt_head(uint8_t idx, satt_head_t *h);
 uint8_t  satt_txs(uint8_t idx, satt_tx_t tx[SATT_TX]);
+
+/* The decoder of a transmitter (SATT_DEC_*), from its flags. */
+static inline uint8_t satt_dec(const satt_tx_t *t)
+{
+    return (uint8_t) ((t->flags & SATT_F_DEC) >> SATT_F_DEC_SH);
+}
 
 /* Install from the link (btlink_RD55.c): 0, -1 the area holds other data,
  * -2 flash error, -3 not a valid table or checksum, -4 bad request */

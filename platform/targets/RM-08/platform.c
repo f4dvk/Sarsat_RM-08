@@ -717,13 +717,12 @@ uint16_t rd55_adc1(uint8_t channel)
 #include <interfaces/delays.h>
 
 #define OV_SPAN(n) extern uint8_t __load_start_##n[], __load_stop_##n[];
-OV_SPAN(ov_sat) OV_SPAN(ov_hf) OV_SPAN(ov_sstv) OV_SPAN(ov_pocsag)
+OV_SPAN(ov_hf) OV_SPAN(ov_sstv) OV_SPAN(ov_pocsag)
 OV_SPAN(ov_sonde) OV_SPAN(ov_ism) OV_SPAN(ov_marine) OV_SPAN(ov_acars)
 extern uint8_t _ov_vma[];
 
 static const struct { const uint8_t *from, *to; } ovSpan[RM08_OV_COUNT] =
 {
-    [RM08_OV_SAT]    = { __load_start_ov_sat,    __load_stop_ov_sat    },
     [RM08_OV_HF]     = { __load_start_ov_hf,     __load_stop_ov_hf     },
     [RM08_OV_SSTV]   = { __load_start_ov_sstv,   __load_stop_ov_sstv   },
     [RM08_OV_POCSAG] = { __load_start_ov_pocsag, __load_stop_ov_pocsag },
@@ -787,19 +786,19 @@ void rm08_ovDecoderEnd(void)
     ovDec = false;
 }
 
+/*
+ * The satellites screen does not take the area any more: its code (SGP4, sky
+ * plot) runs from the flash since 19/12/2026, so that a decoder may run while
+ * a satellite is tracked -- what the Doppler correction needs. The area is
+ * sized by the ISM group, so no RAM was lost.
+ */
 bool rm08_ovSatTry(void)
 {
-    pthread_mutex_lock(&ovMtx);
-    ovSat = true;                           /* no decoder of the area starts */
-    bool ok = !ovDec;
-    if(ok) ovCopy(RM08_OV_SAT);
-    pthread_mutex_unlock(&ovMtx);
-    return ok;
+    return true;
 }
 
 void rm08_ovSatRelease(void)
 {
-    ovSat = false;
 }
 
 bool rm08_ovIs(uint8_t id)

@@ -78,6 +78,7 @@
 #include "rtx/sarsat_rx.h"
 #include "rtx/decoders.h"
 #include "protocols/DECODERS/declog.h"
+#include "protocols/DECODERS/sstv_shots.h"
 #include "protocols/DECODERS/ismscan.h"
 #include "protocols/DECODERS/sstv_view.h"
 #ifndef CONFIG_NO_DMR
@@ -2340,6 +2341,12 @@ void ui_updateFSM(bool *sync_rtx)
     redraw_needed = true;
     if(standby) redraw_needed = false;
 
+    /* the SSTV picture goes to the flash as it is received (sstv_shots.c):
+     * the sectors are erased from here, a sector per pass, never from the
+     * thread that decodes -- an erase takes as long as half a row */
+    if((state.channel.mode == OPMODE_DECODER) && (state.decoder == DEC_SSTV))
+        sstv_shotPump(declog_utcNow());
+
 #ifdef PLATFORM_RM08
     /* the satellites: passes, and the Doppler of the one followed, also
      * while the screen is in standby */
@@ -2965,6 +2972,10 @@ void ui_updateFSM(bool *sync_rtx)
                 {
                     if(ui_state.dec_kind != DEC_SSTV)
                         ui_state.dec_view = (ui_state.dec_view == 2) ? 0 : 2;
+                    else
+                        /* SSTV: the picture kept in the flash, shown again
+                         * (user, 19/12/2026) */
+                        sstv_shotShow();
                 }
                 else if(msg.keys & (KEY_UP | KNOB_LEFT))
                 {

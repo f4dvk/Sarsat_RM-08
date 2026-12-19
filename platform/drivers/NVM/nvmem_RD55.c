@@ -83,6 +83,19 @@ _Static_assert(HIST_START >= 0x190000u, "history overlaps stock data");
 _Static_assert(HIST_END   <= RW_START,  "history overlaps the settings window");
 _Static_assert((HIST_END - HIST_START) == 2 * SECTOR, "two history sectors");
 
+/*
+ * The picture received in SSTV, at the size it came in: one sector for the
+ * header, then 320 x 256 in RGB565 (160 KB). It sits in the free run below
+ * the history, which leaves 20 KB of that run unused.
+ */
+#define RXI_START    0x190000u
+#define RXI_PIX_OFF  SECTOR
+#define RXI_END      (RXI_START + RXI_PIX_OFF + RD55_RXIMG_PIX)
+
+_Static_assert(RXI_START >= 0x190000u, "received picture overlaps stock data");
+_Static_assert(RXI_END   <= HIST_START, "received picture overlaps the history");
+_Static_assert((RD55_RXIMG_PIX % SECTOR) == 0, "picture not sector aligned");
+
 /* The picture area: data, then one sector for the marker */
 #define IMG_START    0x1D0000u
 #define IMG_END      0x1F0000u
@@ -911,6 +924,64 @@ int rd55_imgRead(uint32_t off, void *data, size_t len)
 {
     if(!flashOk || !inImg(off, len)) return -1;
     return (nvm_devRead(&rawFlash, IMG_START + off, data, len) < 0) ? -1 : 0;
+}
+
+/* ------------------------------------------------- picture received ----- */
+
+/* bytes of pixels whose sectors are erased and still unwritten */
+static uint32_t rxiErased = 0;
+
+int rd55_rxImgInfo(rd55_rxImgHdr_t *out)
+{
+    if(!flashOk || (out == NULL)) return -EACCES;
+    if(nvm_devRead(&rawFlash, RXI_START, out, sizeof(*out)) < 0) return -EIO;
+    if(out->magic != RD55_RXIMG_MAGIC) return -ENOENT;
+    if((out->w == 0) || (out->w > RD55_RXIMG_W) ||
+       (out->h == 0) || (out->h > RD55_RXIMG_H)) return -ENOENT;
+    return 0;
+}
+
+int rd55_rxImgRead(uint32_t off, void *data, size_t len)
+{
+    if(!flashOk || (data == NULL) || (len == 0)) return -EACCES;
+    if((off > RD55_RXIMG_PIX) || (len > (RD55_RXIMG_PIX - off))) return -EACCES;
+    if(nvm_devRead(&rawFlash, RXI_START + RXI_PIX_OFF + off, data, len) < 0) return -EIO;
+    return 0;
+}
+
+int32_t rd55_rxImgErase(uint32_t upTo, bool restart)
+{
+    if(!flashOk) return -1;
+    if(restart)
+    {
+        /* the header goes first: the picture it describes is gone */
+        if(nvm_devErase(&rawFlash, RXI_START, SECTOR) < 0) return -1;
+        rxiErased = 0;
+        return 0;
+    }
+    if(upTo > RD55_RXIMG_PIX) upTo = RD55_RXIMG_PIX;
+    if(rxiErased >= upTo) return (int32_t) rxiErased;
+    /* one sector per call: ~45 ms, the caller comes back */
+    if(nvm_devErase(&rawFlash, RXI_START + RXI_PIX_OFF + rxiErased, SECTOR) < 0) return -1;
+    rxiErased += SECTOR;
+    return (int32_t) rxiErased;
+}
+
+int rd55_rxImgWrite(uint32_t off, const void *data, size_t len)
+{
+    if(!flashOk || (data == NULL) || (len == 0)) return -EACCES;
+    if((off > RD55_RXIMG_PIX) || (len > (RD55_RXIMG_PIX - off))) return -EACCES;
+    if((off + len) > rxiErased) return -EACCES;         /* not erased yet */
+    if(nvm_devWrite(&rawFlash, RXI_START + RXI_PIX_OFF + off, data, len) < 0) return -EIO;
+    return 0;
+}
+
+int rd55_rxImgFinish(const rd55_rxImgHdr_t *hdr)
+{
+    if(!flashOk || (hdr == NULL)) return -EACCES;
+    if(hdr->magic != RD55_RXIMG_MAGIC) return -EINVAL;
+    if(nvm_devWrite(&rawFlash, RXI_START, hdr, sizeof(*hdr)) < 0) return -EIO;
+    return 0;
 }
 
 int rd55_imgBegin(uint32_t len)

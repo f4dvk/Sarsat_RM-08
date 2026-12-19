@@ -29,6 +29,11 @@ decoder_t;
 
 const decoder_t *decoder_get(uint8_t kind);
 
+/* Satellite telemetry: the rate the satellite screen asks for, from the
+ * table of the application (9600, 4800, 1200; 0 = the two usual ones at
+ * once). Set before the mode opens. */
+void dec_sattlm_setBaud(uint16_t baud);
+
 /* APRS: run the demodulator always on (background APRS in FM, dec_aprs.c) */
 void dec_aprs_setOpen(bool open);
 

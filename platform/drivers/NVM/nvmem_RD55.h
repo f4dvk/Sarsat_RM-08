@@ -54,6 +54,47 @@ int rd55_imgBegin(uint32_t len);
 int rd55_imgWrite(uint32_t off, const void *data, size_t len);
 
 /*
+ * Picture received in SSTV, kept at the size it was received so it can be
+ * looked at again (user, 19/12/2026): the last one, in the free run of the
+ * flash -- 320 x 256 in RGB565 is 160 KB, there is no room for two.
+ *
+ * The decoder has no such picture in RAM (it only keeps the 160 x 128 of
+ * the screen), so the rows are written as they come: the screen thread
+ * erases the sectors ahead with rd55_rxImgErase(), the decoder thread
+ * writes each row with rd55_rxImgWrite() into what is already erased, and
+ * the header goes in last, once the picture is whole -- a picture only
+ * counts when its header is there.
+ */
+#define RD55_RXIMG_MAGIC  0x474D4953u           /* "SIMG" */
+#define RD55_RXIMG_W      320                   /* widest picture kept      */
+#define RD55_RXIMG_H      256                   /* tallest picture kept     */
+#define RD55_RXIMG_PIX    ((uint32_t) RD55_RXIMG_W * RD55_RXIMG_H * 2u)
+
+typedef struct
+{
+    uint32_t magic;
+    uint16_t w, h;                  /* size of the picture stored         */
+    uint16_t srcW, srcH;            /* size it was received at            */
+    uint32_t utc;                   /* UTC seconds, 0 unknown             */
+    uint32_t rows;                  /* rows written (missing ones black)  */
+    char     mode[16];              /* "Martin M1"                        */
+}
+rd55_rxImgHdr_t;
+
+/* Header of the picture: 0 when there is one, -ENOENT when there is none. */
+int rd55_rxImgInfo(rd55_rxImgHdr_t *out);
+/* Pixels, from `off` in the picture. 0 when read. */
+int rd55_rxImgRead(uint32_t off, void *data, size_t len);
+/* Erase the sectors of the picture up to `upTo` bytes of pixels (the header
+ * goes with the first call). One sector per call, about 45 ms: from the
+ * screen thread. Returns the bytes erased so far, -1 on error. */
+int32_t rd55_rxImgErase(uint32_t upTo, bool restart);
+/* Write inside what was erased; -EACCES past it. From any thread. */
+int rd55_rxImgWrite(uint32_t off, const void *data, size_t len);
+/* The header, once the picture is whole. */
+int rd55_rxImgFinish(const rd55_rxImgHdr_t *hdr);
+
+/*
  * RM-08: area of the SSB patch of the SI4732 (16 KB, si4732_RM08.c keeps
  * its format). Offsets are from the start of the area. rm08_ssbErase()
  * erases it, only when it is ours (the 4 bytes of `magic` at its start) or

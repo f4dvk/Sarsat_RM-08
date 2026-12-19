@@ -32,3 +32,8 @@ test_aprstx: test_aprstx.c $(DEC)/aprs_tx.c $(DEC)/aprs_rx.c $(DEC)/aprs_parse.c
 # APRS digipeater rule and KISS framing (see test_aprsdigi.c)
 test_aprsdigi: test_aprsdigi.c $(DEC)/aprs_digi.c $(DEC)/aprs_parse.c
 	$(CC) $(CFLAGS) -o $@ $^ -lm
+
+# Satellite telemetry: AX.25 over FSK, generated and decoded (test_sattlm.c)
+test_sattlm: test_sattlm.c $(DEC)/dec_sattlm.c $(DEC)/sonde_demod.c $(DEC)/aprs_rx.c \
+             $(DEC)/declog.c $(DEC)/dec_mem.c
+	$(CC) $(CFLAGS) -o $@ $^ -lm

@@ -40,6 +40,7 @@ enum decoderKind
     DEC_ISM,            /* ISM 433 MHz OOK remotes and sensors     */
     DEC_MARINE,         /* Marine VHF: AIS, DSC (channel 70), ATIS */
     DEC_ACARS,          /* ACARS air band datalink, AM MSK 2400 bps */
+    DEC_SATTLM,         /* Satellite telemetry: AX.25 over FSK 9k6 / 4k8 / 1k2 */
     DEC_COUNT,          /* the modes of the launcher and of the app     */
     /* RM-08: decoders of the HF screen (the SI4732 audio), not in the
      * launcher nor in the tables sized DEC_COUNT */
@@ -56,7 +57,7 @@ enum decoderKind
 static inline bool dec_rawTap(uint8_t kind)
 {
     return (kind == DEC_ISM) || (kind == DEC_SONDE) || (kind == DEC_MARINE) ||
-           (kind == DEC_POCSAG);
+           (kind == DEC_POCSAG) || (kind == DEC_SATTLM);
 }
 
 

@@ -534,6 +534,18 @@ bool sat_passStep(sat_pass_t *p, const sat_sgp4_t *s, const sat_obs_t *o, uint16
                     if(a < p->aos) a = p->aos;
                     if(b > p->los) b = p->los;
                     if(b > a) highest(s, o, a, b, p);
+                    /* trop bas pour servir : on enchaîne sur le suivant */
+                    if((p->maxEl < SAT_MIN_EL) && (p->los < p->until))
+                    {
+                        p->prevT  = p->los;
+                        p->prevEl = 0.0f;
+                        p->t      = p->los + STEP_PASS;
+                        p->maxEl  = 0.0f;
+                        p->aos    = 0.0;
+                        p->tca    = 0.0;
+                        p->state  = SAT_PS_AOS;
+                        break;
+                    }
                     p->state = SAT_PS_DONE;
                     return true;
                 }

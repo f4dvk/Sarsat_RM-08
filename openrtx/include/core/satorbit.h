@@ -125,6 +125,14 @@ typedef struct
 }
 sat_pass_t;
 
+/*
+ * Élévation minimale d'un passage montré : l'horizon d'un poste portatif est
+ * encombré et un passage qui ne dépasse pas cette hauteur ne sert à rien.
+ * La recherche saute donc les passages qui culminent plus bas (demandé le
+ * 19/12/2026).
+ */
+#define SAT_MIN_EL  10.0f
+
 void sat_passStart(sat_pass_t *p, double from, double span);
 bool sat_passStep(sat_pass_t *p, const sat_sgp4_t *s, const sat_obs_t *o, uint16_t budget);
 

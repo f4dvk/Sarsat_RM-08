@@ -123,6 +123,11 @@ SECTIONS
          * RM-08, whose image starts 4 KB later, 2026-12-14) */
         _hot_end = .;
 
+        /* the satellite screen (SGP4 and the sky plot): out of the fast half,
+         * it is drawn once a second (19/12/2026) */
+        *(.sattext .sattext.*)
+        *core_satorbit*(.text .text.*)
+
         /* Code of the files above that does not need to be fast: tagged
          * COLD in the source (the status bar and the pop-ups of the display
          * driver, the settings read by the user interface). It is drawn or
@@ -131,8 +136,8 @@ SECTIONS
         *(.coldtext .coldtext.*)
 
         /* the decoders that run from the RAM are left out here, see .data */
-        *(EXCLUDE_FILE(*DECODERS_sstv_decoder* *DECODERS_dec_sstv* *DECODERS_cordic* *DECODERS_half_band_filter2* *DECODERS_pocsag* *DECODERS_flex* *DECODERS_dec_pocsag* *DECODERS_sonde_* *DECODERS_dec_sonde* *DECODERS_dec_ism* *DECODERS_ookpulse* *DECODERS_fskburst* *DECODERS_ais* *DECODERS_dsc* *DECODERS_dec_marine* *DECODERS_dec_acars* *rtl433_rtl433_glue* *rtl433_bitbuffer* *rtl433_util* *rtl433_bresser_5in1* *rtl433_bresser_6in1* *rtl433_bresser_7in1* *rtl433_lacrosse_tx34* *rtl433_lacrosse_tx35* *core_satorbit* *DECODERS_dec_ft8.c.o *DECODERS_dec_ft4.c.o *DECODERS_dec_cw* *DECODERS_dec_rtty* *DECODERS_dec_hfaprs* *DECODERS_hfspec*) .text)
-        *(EXCLUDE_FILE(*DECODERS_sstv_decoder* *DECODERS_dec_sstv* *DECODERS_cordic* *DECODERS_half_band_filter2* *DECODERS_pocsag* *DECODERS_flex* *DECODERS_dec_pocsag* *DECODERS_sonde_* *DECODERS_dec_sonde* *DECODERS_dec_ism* *DECODERS_ookpulse* *DECODERS_fskburst* *DECODERS_ais* *DECODERS_dsc* *DECODERS_dec_marine* *DECODERS_dec_acars* *rtl433_rtl433_glue* *rtl433_bitbuffer* *rtl433_util* *rtl433_bresser_5in1* *rtl433_bresser_6in1* *rtl433_bresser_7in1* *rtl433_lacrosse_tx34* *rtl433_lacrosse_tx35* *core_satorbit* *DECODERS_dec_ft8.c.o *DECODERS_dec_ft4.c.o *DECODERS_dec_cw* *DECODERS_dec_rtty* *DECODERS_dec_hfaprs* *DECODERS_hfspec*) .text.*)
+        *(EXCLUDE_FILE(*DECODERS_sstv_decoder* *DECODERS_dec_sstv* *DECODERS_cordic* *DECODERS_half_band_filter2* *DECODERS_pocsag* *DECODERS_flex* *DECODERS_dec_pocsag* *DECODERS_sonde_* *DECODERS_dec_sonde* *DECODERS_dec_ism* *DECODERS_ookpulse* *DECODERS_fskburst* *DECODERS_ais* *DECODERS_dsc* *DECODERS_dec_marine* *DECODERS_dec_acars* *rtl433_rtl433_glue* *rtl433_bitbuffer* *rtl433_util* *rtl433_bresser_5in1* *rtl433_bresser_6in1* *rtl433_bresser_7in1* *rtl433_lacrosse_tx34* *rtl433_lacrosse_tx35* *DECODERS_dec_ft8.c.o *DECODERS_dec_ft4.c.o *DECODERS_dec_cw* *DECODERS_dec_rtty* *DECODERS_dec_hfaprs* *DECODERS_hfspec*) .text)
+        *(EXCLUDE_FILE(*DECODERS_sstv_decoder* *DECODERS_dec_sstv* *DECODERS_cordic* *DECODERS_half_band_filter2* *DECODERS_pocsag* *DECODERS_flex* *DECODERS_dec_pocsag* *DECODERS_sonde_* *DECODERS_dec_sonde* *DECODERS_dec_ism* *DECODERS_ookpulse* *DECODERS_fskburst* *DECODERS_ais* *DECODERS_dsc* *DECODERS_dec_marine* *DECODERS_dec_acars* *rtl433_rtl433_glue* *rtl433_bitbuffer* *rtl433_util* *rtl433_bresser_5in1* *rtl433_bresser_6in1* *rtl433_bresser_7in1* *rtl433_lacrosse_tx34* *rtl433_lacrosse_tx35* *DECODERS_dec_ft8.c.o *DECODERS_dec_ft4.c.o *DECODERS_dec_cw* *DECODERS_dec_rtty* *DECODERS_dec_hfaprs* *DECODERS_hfspec*) .text.*)
         /* what the rest of the firmware calls in an overlay file while that
          * group is not loaded (sstv_getView) */
         *(.restext .restext.*)
@@ -240,12 +245,6 @@ SECTIONS
      */
     OVERLAY : NOCROSSREFS AT (LOADADDR(.data) + SIZEOF(.data))
     {
-        .ov_sat
-        {
-            *core_satorbit*(.text .text.*)
-            *(.ov_sat .ov_sat.*)
-            . = ALIGN(4);
-        }
         .ov_hf
         {
             *DECODERS_dec_ft8.c.o(.text .text.*)
@@ -310,7 +309,7 @@ SECTIONS
             . = ALIGN(4);
         }
     } > ram
-    _ov_vma = ADDR(.ov_sat);
+    _ov_vma = ADDR(.ov_hf);
     /* end of the image in the flash: the overlays are loaded after .data,
      * the SSB patch of a personal image is appended here (si4732_RM08.c) */
     _image_end = LOADADDR(.ov_acars) + SIZEOF(.ov_acars);
