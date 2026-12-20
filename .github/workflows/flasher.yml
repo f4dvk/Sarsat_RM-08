@@ -6,6 +6,7 @@ name: Mettre à jour le flasher en ligne
 on:
   release:
     types: [published]
+  workflow_dispatch:      # « Run workflow » : essai à la main
 
 permissions: {}
 
