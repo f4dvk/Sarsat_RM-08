@@ -22,8 +22,19 @@ jobs:
             echo "Secret SITE_TOKEN absent : le site se mettra à jour tout seul, plus tard."
             exit 0
           fi
-          curl -fsS -X POST \
-            -H "Authorization: Bearer $SITE_TOKEN" \
+          # espaces et retours à la ligne collés avec le jeton : retirés
+          T=$(printf '%s' "$SITE_TOKEN" | tr -d '[:space:]')
+          case "$T" in
+            github_pat_*) kind="jeton fine-grained" ;;
+            ghp_*)        kind="jeton classique" ;;
+            *)            kind="PAS un jeton GitHub (ni github_pat_ ni ghp_)" ;;
+          esac
+          echo "Secret : ${#SITE_TOKEN} caractères, ${#T} sans les blancs, $kind"
+          code=$(curl -sS -o reponse.txt -w '%{http_code}' -X POST \
+            -H "Authorization: Bearer $T" \
             -H "Accept: application/vnd.github+json" \
             https://api.github.com/repos/f4dvk/MultiRX_Web/actions/workflows/site.yml/dispatches \
-            -d '{"ref":"main"}'
+            -d '{"ref":"main"}')
+          echo "Réponse de GitHub : $code"
+          cat reponse.txt
+          [ "$code" = 204 ] || [ "$code" = 200 ]
