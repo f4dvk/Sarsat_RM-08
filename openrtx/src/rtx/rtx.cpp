@@ -342,7 +342,20 @@ uint8_t rtx_getNoise()
  * the hiss does not open it, close as soon as the noise reaches thr + 2.
  * Called every rtx cycle (30 ms).
  */
+#ifdef PLATFORM_RM08
+/*
+ * RM-08 (BK4829, glitch count of register 0x63 times 4): the thresholds
+ * found with a generator on a radio of the family that has the same chip
+ * and the same squelch code (user, 21/12/2026). The table above opened
+ * level 1 at -124 dBm there, on an audio already clear: level 1 now opens
+ * at 25 counts or less, then 22, 19, 16, 13, 10, 7, 4, and 1 at level 9
+ * (threshold = 4 n + 4, closing at n + 2), from a loose squelch to a tight
+ * one. Not measured on the RM-08 itself.
+ */
+static const uint8_t sqlThr[10] = { 0, 104, 92, 80, 68, 56, 44, 32, 20, 8 };
+#else
 static const uint8_t sqlThr[10] = { 0, 64, 60, 55, 49, 42, 35, 27, 19, 11 };
+#endif
 
 /*
  * 12.5 kHz FM: the AT1846S reads the noise ~11 dB lower (the TYT factory
@@ -351,7 +364,12 @@ static const uint8_t sqlThr[10] = { 0, 64, 60, 55, 49, 42, 35, 27, 19, 11 };
  * scaled between the narrow hiss (~55) and a strong signal (~4). The
  * decoder modes always run the chip at 25 kHz (radio_setOpmode).
  */
+#ifdef PLATFORM_RM08
+/* BK4829: the same counts in 12.5 kHz (not measured apart) */
+static const uint8_t sqlThrN[10] = { 0, 104, 92, 80, 68, 56, 44, 32, 20, 8 };
+#else
 static const uint8_t sqlThrN[10] = { 0, 53, 50, 46, 41, 35, 29, 23, 16, 10 };
+#endif
 
 uint8_t rtx_squelchThreshold(uint8_t level)
 {

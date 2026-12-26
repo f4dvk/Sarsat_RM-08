@@ -228,8 +228,16 @@ void OpMode_Decoder::startCapture(uint8_t k)
     if(basebandId < 0) declog_end();
 }
 
+#ifdef PLATFORM_RM08
+static void bgStop(void);
+#endif
+
 void OpMode_Decoder::stopCapture()
 {
+    afspec_release();   /* taken after the blocks of the decoder: given back first */
+    #ifdef PLATFORM_RM08
+    bgStop();           /* the APRS decoder beside: the same */
+    #endif
     if(basebandId >= 0)
         audioStream_terminate(basebandId);
     if(basebandPath >= 0)
@@ -386,6 +394,108 @@ void OpMode_Decoder::measureLevel(const stream_sample_t *s, size_t n)
 #endif
 }
 
+#ifdef PLATFORM_RM08
+extern "C" bool    radio_rm08ToneOn(void);
+extern "C" uint8_t radio_rm08AudioSrc(void);
+
+/*
+ * A decoder kept on a VFO (Display -> VfoDec) with the APRS VFO watched: the
+ * APRS decoder runs beside the one of the VFO and gets the audio while the
+ * receiver is on the APRS frequency (user, 19/12/2026). It is the resident
+ * one of the FM mode, at its own rate: the capture of the decoder (32 or
+ * 48 kHz) is brought to 13.2 kHz -- two one-pole low-passes near 4.5 kHz,
+ * then linear interpolation. Memory: its two demodulators, 15 KB of the
+ * arena, taken after the blocks of the decoder; without them, no APRS.
+ */
+static bool     bgAprs = false, bgFail = false;
+static uint32_t rsPh = 0;
+static int32_t  rsL1 = 0, rsL2 = 0, rsPrev = 0;
+static bool     rsRun = false;
+static int16_t  rsOut[256];
+
+static void bgStop(void)
+{
+    if(bgAprs)
+    {
+        decoder_get(DEC_APRS)->stop();
+        dec_aprs_setOpen(false);
+    }
+    bgAprs = false;
+    bgFail = false;
+    rsRun  = false;
+}
+
+static void bgStart(void)
+{
+    afspec_release();               /* it comes back above, the arena is a stack */
+    dec_aprs_setTap(NULL);
+    dec_aprs_setOpen(true);
+    dec_aprs_setFlat(false);
+    const decoder_t *a = decoder_get(DEC_APRS);
+    bgAprs = a->start(a->rate);
+    if(!bgAprs)
+    {
+        dec_aprs_setOpen(false);
+        bgFail = true;              /* no memory: not at every block */
+    }
+}
+
+static void bgFeed(const stream_sample_t *d, size_t n, uint32_t rate)
+{
+    const decoder_t *a = decoder_get(DEC_APRS);
+    const int32_t k = (rate >= 40000) ? 114 : ((rate >= 30000) ? 150 : 256);   /* Q8 */
+    size_t no = 0;
+    for(size_t i = 0; i < n; i++)
+    {
+        int32_t x = ((int32_t) d[i]) << 4;
+        if(!rsRun) { rsL1 = rsL2 = rsPrev = x; rsPh = 0; rsRun = true; }
+        rsL1 += ((x - rsL1) * k) >> 8;
+        rsL2 += ((rsL1 - rsL2) * k) >> 8;
+        /* (a loop: SARSAT captures at 12 kHz, below the rate of the APRS
+         * decoder -- some inputs give two outputs) */
+        uint32_t p = rsPh + a->rate;
+        uint32_t at = rate;
+        for(; p >= at; at += rate)
+        {
+            /* the output instant lies between the last two inputs */
+            int32_t f = (int32_t) (((at - rsPh) << 8) / a->rate);      /* Q8, 0..256 */
+            int32_t y = rsPrev + (((rsL2 - rsPrev) * f) >> 8);
+            y >>= 4;
+            if(y < 0)    y = 0;
+            if(y > 4095) y = 4095;
+            rsOut[no++] = (int16_t) y;
+            if(no == (sizeof(rsOut) / sizeof(rsOut[0]))) { a->feed(rsOut, no); no = 0; }
+        }
+        rsPh   = p - (at - rate);
+        rsPrev = rsL2;
+    }
+    if(no != 0) a->feed(rsOut, no);
+}
+#endif
+
+/* a block of the capture to the decoder; on the RM-08, with a decoder kept
+ * on a VFO, to the one the receiver is listening for */
+static void feedBlock(const decoder_t *dec, uint8_t kind, const rtxStatus_t *st,
+                      const stream_sample_t *d, size_t n)
+{
+    #ifdef PLATFORM_RM08
+    if(st->decVfo != 0)
+    {
+        uint8_t s = radio_rm08AudioSrc();
+        if(s != 1) rsRun = false;
+        if(s == 2) return;                          /* another VFO is heard */
+        if((s == 1) && (kind != DEC_APRS))
+        {
+            if(bgAprs) bgFeed(d, n, dec->rate);
+            return;
+        }
+    }
+    #else
+    (void) kind; (void) st;
+    #endif
+    dec->feed(d, n);
+}
+
 void OpMode_Decoder::update(rtxStatus_t *const status, const bool newCfg)
 {
     (void) newCfg;
@@ -411,6 +521,18 @@ void OpMode_Decoder::update(rtxStatus_t *const status, const bool newCfg)
         // The speaker is cut with the 1 key, in every decoder (user,
         // 19/12/2026): a decoder is read, not listened to.
         bool wantSpk = !(scanOn && !dwelling) && (status->afMute == 0);
+        // The decoder kept on a VFO (RM-08, Display -> VfoDec): the speaker
+        // follows the squelch as in FM -- the decoder reads the audio under
+        // it anyway, and the VFO the watch plays is heard (user, 19/12/2026)
+        // A watched VFO with a CTCSS / DCS opens on its tone only, as in FM
+        #ifdef PLATFORM_RM08
+        if(status->decVfo != 0)
+        {
+            bool open = rfSqlOpen;
+            if(radio_rm08ToneOn()) open = open && radio_checkRxDigitalSquelch();
+            wantSpk = wantSpk && open;
+        }
+        #endif
         if(spkOpen && !wantSpk)
         {
             audioPath_release(spkPath);
@@ -468,6 +590,16 @@ void OpMode_Decoder::update(rtxStatus_t *const status, const bool newCfg)
         if(block.data != NULL)
         {
             measureLevel(block.data, block.len);
+            #ifdef PLATFORM_RM08
+            /* the decoder kept on a VFO: the APRS decoder beside it while
+             * the APRS VFO is watched */
+            {
+                bool want = (status->decVfo != 0) && (status->decAprs != 0) && (kind != DEC_APRS);
+                if(want && !bgAprs && !bgFail) bgStart();
+                if(!want && (bgAprs || bgFail)) { afspec_release(); bgStop(); }
+            }
+            afspec_release();       /* no spectrum beside a decoder */
+            #endif
             #if defined(PLATFORM_RM08) && defined(RM08_BOOTLOG)
             {
                 /* bench: time taken by the decoder for a block (50 ms of
@@ -532,7 +664,7 @@ void OpMode_Decoder::update(rtxStatus_t *const status, const bool newCfg)
                 #ifdef PLATFORM_RM08
                 eqBlock(const_cast<stream_sample_t *>(block.data), block.len);
                 #endif
-                dec->feed(block.data, block.len);
+                feedBlock(dec, kind, status, block.data, block.len);
                 uint32_t dt = (uint32_t) (getTick() - t0);
                 sum += dt;
                 if(dt > worst) worst = dt;
@@ -550,7 +682,7 @@ void OpMode_Decoder::update(rtxStatus_t *const status, const bool newCfg)
             #ifdef PLATFORM_RM08
                 eqBlock(const_cast<stream_sample_t *>(block.data), block.len);
                 #endif
-                dec->feed(block.data, block.len);
+                feedBlock(dec, kind, status, block.data, block.len);
             return;
         }
     }

@@ -68,7 +68,10 @@ enum AdcChannel
  * only, 144-146 and 430-440 MHz only (5 s at most at first, the usual 3
  * minutes since, user 2026-12-14), the level and the APC
  * value shown on the transmit screen (the powers: radio_RM08.c txApc). */
-#define RM08_TX_BENCH
+/* off since 22/12/2026 (user): the bench limits kept 444 MHz and every
+ * frequency outside 144-146 / 430-440 / 26-30 MHz from transmitting; now
+ * 136-174, 400-520 and 26-30 MHz as the driver allows */
+/* #define RM08_TX_BENCH */
 /* RM-08 bring-up: state of the receiver on the last line of the screen
  * (off since 14/12: the receive audio works) */
 /* #define RM08_RFDBG */

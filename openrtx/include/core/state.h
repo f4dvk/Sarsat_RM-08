@@ -37,6 +37,8 @@ typedef struct {
     bool    ism_scan;             // ISM mode: 433 MHz band scan running
     bool    monitor;              // Side key MONITOR: squelch held open
     bool    dec_mute;             // Decoders: speaker cut with the 1 key
+    bool    vfo_dec_bg;           // RM-08: the decoder runs for a VFO that is NOT the one in use (the receiver stays on it, the VFO in use is watched)
+    bool    vfo_dec_on;           // RM-08: the decoder runs for the VFO in use (Display -> VfoDec), not for a decoder screen
     bool    dmr_test;             // DMR RX test screen: VFO received in DMR
     bool    chan_mem;             // the channel is a codeplug one (MEM screen last)
     uint32_t dmr_dst;             // DMR in use: TX destination (TG or private ID)
@@ -131,6 +133,51 @@ static inline freq_t rm08_aprsVfoFreq(const state_t *s, bool *isActive)
     if(d == 0) { if(isActive) *isActive = true; return 0; }
     const vfoMem_t *v = (d == 1) ? &s->vfo_other : &s->vfo_third;
     return (v->ch.mode == OPMODE_FM) ? v->ch.rx_frequency : 0;
+}
+
+/* the channel of the other VFO whatever its mode: its memory channel when
+ * it is on one (ui.c), never NULL */
+const channel_t *rm08_otherChAny(void);
+/* the VFO the receiver is on (0 A, 1 B): the one in use, or the one of the
+ * decoder kept on a VFO while the other is in use (vfo_dec_bg) */
+static inline uint8_t rm08_rxVfo(const state_t *s)
+{
+    uint8_t sel = (uint8_t) (((s->settings.vfo_sel <= 2) ? s->settings.vfo_sel : 0) & 1u);
+    uint8_t vd  = s->settings.vfo_dec;
+    if(!s->vfo_dec_bg || (vd < 1) || (vd > 14)) return sel;
+    return (uint8_t) (((vd <= 12) ? (uint8_t) ((vd - 1) / 6) : (uint8_t) (vd - 13)) & 1u);
+}
+/* channel of the VFO d places after the one in use: two VFOs here, any d
+ * but 0 is the other one */
+static inline const channel_t *rm08_vfoCh(const state_t *s, uint8_t d)
+{
+    return (d == 0) ? &s->channel : rm08_otherChAny();
+}
+/* channel of VFO i (0 A, 1 B), whichever is in use */
+static inline const channel_t *rm08_vfoChAbs(const state_t *s, uint8_t i)
+{
+    uint8_t sel = (uint8_t) (((s->settings.vfo_sel <= 2) ? s->settings.vfo_sel : 0) & 1u);
+    return ((i & 1u) == sel) ? &s->channel : rm08_otherChAny();
+}
+/* the APRS VFO as the receiver sees it: 0 and *isActive when the receiver
+ * is on it */
+static inline freq_t rm08_aprsVfoFreqRx(const state_t *s, bool *isActive)
+{
+    if(!s->vfo_dec_bg) return rm08_aprsVfoFreq(s, isActive);
+    if(isActive) *isActive = false;
+    uint8_t a = s->settings.aprs_vfo;
+    const channel_t *rc = rm08_vfoChAbs(s, rm08_rxVfo(s));
+    if(a == 3)
+    {
+        freq_t g = cps_rd55_aprsRxFreq();
+        if(g == 0) g = 144800000u;
+        if(rc->rx_frequency == g) { if(isActive) *isActive = true; return 0; }
+        return g;
+    }
+    if((a < 1) || (a > 2)) return 0;
+    if((uint8_t) (a - 1) == rm08_rxVfo(s)) { if(isActive) *isActive = true; return 0; }
+    const channel_t *c = rm08_vfoChAbs(s, (uint8_t) (a - 1));
+    return (c->mode == OPMODE_FM) ? c->rx_frequency : 0;
 }
 #endif
 

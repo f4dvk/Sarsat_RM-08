@@ -51,6 +51,9 @@ void sarsat_getReport(sarsat_report_t *out);
  */
 uint32_t sarsat_getSeq(void);
 
+/** Beacons decoded since power on, repeats included (never starts again). */
+uint32_t sarsat_getCount(void);
+
 #ifdef __cplusplus
 }
 #endif

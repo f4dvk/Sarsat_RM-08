@@ -174,6 +174,10 @@ void v6_vfoSwap(bool *sync_rtx)
     bool mr = (state.ui_screen == MAIN_MEM);
     if(!mr && (state.ui_screen != MAIN_VFO)) return;
 
+    /* the decoder kept on this VFO stops: the VFO is stored in FM */
+    extern void ui_vfoDecOff(bool *sync_rtx);
+    ui_vfoDecOff(sync_rtx);
+
     vfoMem_t shown;
     memset(&shown, 0, sizeof(shown));
     shown.ch     = mr ? state.vfo_channel : state.channel;     /* its VFO frequency */
@@ -301,6 +305,7 @@ enum v6Item
     V_KP1S, V_KP1L, V_KP2S, V_KP2L,               /* key slots 6..9: P1 / P2 */
     V_GAINRX, V_VOICE, V_DACTEST, V_POTREG, V_MICG,
     V_BLMAX, V_BLTIME, V_BATTXT, V_AFSPEC, V_BOOTNM,
+    V_VFODEC,                                     /* RM-08: a decoder kept on VFO A or B */
     V_M_SARSAT, V_M_APRS, V_M_POCSAG, V_M_SONDE, V_M_SSTV, V_M_ISM, V_DECGAIN,
     V_HISTO,                                      /* cross-mode history (Modes grid) */
     V_APRSFM, V_APRSPOP, V_APRSBL,
@@ -342,6 +347,9 @@ enum v6Item
     V_BTSRCH, V_BTDEV, V_BTFORGET,                /* RM-08: headsets around, the one to connect, pairings cleared */
     V_BTMIC, V_BTVOL,                             /* RM-08: gains of the Bluetooth audio link */
     V_BTSPK,                                      /* RM-08: speaker kept on with the audio link up */
+    V_SCAN,                                       /* RM-08: scan of the marked memory channels */
+    V_DECBIP,                                     /* RM-08: beep on a frame of the decoder kept on a VFO */
+    V_DECPOP,                                     /* RM-08: sheet of a frame of that decoder: off, 10 s, until EXIT */
 };
 
 /* TX power trim (Service -> PwrL / PwrM / PwrH): the band is the one of the
@@ -432,7 +440,8 @@ static const v6item_t catChannels[] =
     {"TxODir", V_TXODIR}, {"TxOffs", V_TXOFFS},
     {"W/N",    V_WN},
 #ifdef PLATFORM_RM08
-    {"DualW",  V_DUALW},          /* the two other VFOs watched beside it */
+    {"DualW",  V_DUALW},          /* the other VFO watched beside it */
+    {"Scan",   V_SCAN},           /* the marked memory channels, on the VFO in use */
 #endif
 #ifdef PLATFORM_RD55
     {"Mode",   V_CHMODE},         /* FM / DISC / AM (air band)            */
@@ -481,6 +490,9 @@ static const v6item_t catAudio[]   =
 #endif
     {"Voice", V_VOICE},
     {"Gain dec", V_DECGAIN},
+#ifdef PLATFORM_RM08
+    {"DecBip", V_DECBIP},         /* a beep on a frame of the decoder kept on a VFO */
+#endif
 #ifndef PLATFORM_RM08
     {"DAC test", V_DACTEST},      /* RM-08: nothing reads it (audio_MDx.cpp only) */
     {"Pot/reg", V_POTREG},        /* RM-08: the knob is not read, a fixed value */
@@ -496,6 +508,10 @@ static const v6item_t catDisplay[] =
 #endif
     {"Spectre", V_AFSPEC}, {"BootNm", V_BOOTNM},
     {"Fuseau", V_UTCOFS},
+#ifdef PLATFORM_RM08
+    {"VfoDec", V_VFODEC},             /* a decoder on VFO A or B */
+    {"DecPop", V_DECPOP},             /* the sheet of a frame of that decoder */
+#endif
 };
 static const v6item_t catModes[]   =
 {
@@ -636,6 +652,7 @@ static color_t itemColor(uint8_t id)
         case V_BATTXT:   return th_rgb(170, 255,  60);
         case V_UTCOFS:   return th_rgb(205, 215, 230);
         case V_AFSPEC:   return th_rgb(255,  90, 200);
+        case V_VFODEC:   return th_rgb(170, 255,  60);
         case V_BOOTNM:   return th_rgb(240, 250, 255);
         case V_HISTO:    return th_rgb(120, 180, 255);
         case V_M_SARSAT: return th_modeColor(DEC_SARSAT);
@@ -929,6 +946,15 @@ static int32_t itemGet(uint8_t id)
         case V_BATTXT: return state.settings.showBatteryIcon ? 1 : 0;
         case V_UTCOFS: return state.settings.utc_timezone;
         case V_AFSPEC: return state.settings.afspec_off ? 0 : 1;
+        case V_VFODEC:
+        {
+            /* the list reads OFF, A x 7, B x 7; the stored value keeps SARSAT
+             * at 13 on A, 14 on B */
+            uint8_t d = state.settings.vfo_dec;
+            if((d < 1) || (d > 14)) return 0;
+            if(d >= 13) return (d == 13) ? 7 : 14;
+            return (d <= 6) ? d : d + 1;
+        }
         case V_DECGAIN:return state.settings.sarsat_gain;
         case V_FRCALI: return state.settings.freq_cal;
         case V_DMRCAL: return state.settings.dmr_txcal;
@@ -981,6 +1007,9 @@ static int32_t itemGet(uint8_t id)
 #ifdef PLATFORM_RM08
         case V_APRSVFO: return (state.settings.aprs_vfo <= 3) ? state.settings.aprs_vfo : 0;
         case V_DUALW:   return state.settings.dw_off ? 0 : 1;
+        case V_SCAN:    { extern bool ui_scanOn(uint8_t *vfo); return ui_scanOn(NULL) ? 1 : 0; }
+        case V_DECBIP:  return state.settings.dec_beep ? 1 : 0;
+        case V_DECPOP:  return (state.settings.dec_pop <= 2) ? state.settings.dec_pop : 0;
 #endif
         case V_SSTVBAND: return state.settings.sstv_noband ? 0 : 1;
         case V_BTPROBE:
@@ -1149,6 +1178,12 @@ static void itemSet(uint8_t id, int32_t v, bool *sync_rtx)
             break;
         case V_UTCOFS:
             state.settings.utc_timezone = (int8_t) v;
+            break;
+        case V_VFODEC:
+            if((v < 1) || (v > 14)) state.settings.vfo_dec = 0;
+            else if(v == 7)         state.settings.vfo_dec = 13;
+            else if(v == 14)        state.settings.vfo_dec = 14;
+            else                    state.settings.vfo_dec = (uint8_t) ((v <= 6) ? v : v - 1);
             break;
         case V_AFSPEC:
             state.settings.afspec_off = v ? 0 : 1;
@@ -1340,6 +1375,20 @@ static void itemSet(uint8_t id, int32_t v, bool *sync_rtx)
             state.settings.dw_off = v ? 0 : 1;
             *sync_rtx = true;
             break;
+        case V_DECBIP:
+            state.settings.dec_beep = v ? 1 : 0;
+            break;
+        case V_DECPOP:
+            state.settings.dec_pop = (v <= 2) ? (uint8_t) v : 0;
+            break;
+        case V_SCAN:
+        {
+            extern bool ui_scanStart(uint8_t vfo);
+            extern void ui_scanStop(void);
+            if(v) (void) ui_scanStart((uint8_t) (state.settings.vfo_sel & 1u));
+            else  ui_scanStop();
+            break;
+        }
         case V_BTMODE: state.settings.dmr_cc   = (uint8_t) (((v >= 0) && (v <= 2)) ? v : 0); break;
         case V_BTSPK:  state.settings.dmr_tg[0] = v ? 1 : 0; break;
         case V_BTMIC:  state.settings.dmr_ts   = (uint8_t) (((v >= 0) && (v <= 5)) ? v + 1 : 0); break;
@@ -1441,6 +1490,7 @@ static void itemRange(uint8_t id, int32_t *lo, int32_t *hi, int32_t *step, bool 
         case V_BATTXT: *hi = 1; break;
         case V_UTCOFS: *lo = -24; *hi = 28; *step = 1; *wrap = false; break;   /* -12 h .. +14 h */
         case V_AFSPEC: *hi = 1; break;
+        case V_VFODEC: *hi = 14; break;     /* OFF, A x 7, B x 7 */
         case V_DECGAIN:*hi = 15; *wrap = false; break;
         case V_FRCALI: *lo = -200; *hi = 200; *wrap = false; break;    /* +-20.0 ppm */
         case V_DMRCAL: *lo = -100; *hi = 100; *wrap = false; break;    /* ~+-2 kHz */
@@ -1477,6 +1527,9 @@ static void itemRange(uint8_t id, int32_t *lo, int32_t *hi, int32_t *step, bool 
 #ifdef PLATFORM_RM08
         case V_APRSVFO: *hi = 3; break;    /* RM-08: A, B, the hidden one */
         case V_DUALW:   *hi = 1; break;
+        case V_SCAN:    *hi = 1; break;
+        case V_DECBIP:  *hi = 1; break;
+        case V_DECPOP:  *hi = 2; break;
         case V_BTMODE:  *hi = 2; break;
         case V_BTSPK:   *hi = 1; break;
         case V_BTMIC:   *hi = 5; break;
@@ -1620,6 +1673,14 @@ static void itemFormat(uint8_t id, int32_t v, char *buf, size_t len)
             if(v == 0)          snprintf(buf, len, "UTC");
             else if((a % 2) == 0) snprintf(buf, len, "%c%ldh", (v < 0) ? '-' : '+', a / 2);
             else                snprintf(buf, len, "%c%ldh30", (v < 0) ? '-' : '+', a / 2);
+            break;
+        }
+        case V_VFODEC:
+        {
+            static const char *const dn[7] = {"APRS", "POCSAG", "SONDE", "ISM", "MARINE", "ACARS",
+                                              "SARSAT"};
+            if((v < 1) || (v > 14)) snprintf(buf, len, "OFF");
+            else snprintf(buf, len, "%c %s", (v <= 7) ? 'A' : 'B', dn[(v - 1) % 7]);
             break;
         }
         case V_AFSPEC:
@@ -1794,7 +1855,12 @@ static void itemFormat(uint8_t id, int32_t v, char *buf, size_t len)
             break;
         }
         case V_DUALW:
+        case V_SCAN:
+        case V_DECBIP:
             snprintf(buf, len, "%s", v ? "ON" : "OFF");
+            break;
+        case V_DECPOP:
+            snprintf(buf, len, "%s", (v == 2) ? "PERSIST" : (v ? "ON" : "OFF"));
             break;
         case V_BTMODE:
             snprintf(buf, len, "%s", (v == 2) ? "Dual" : (v ? "Headset" : "Phone"));
@@ -2236,6 +2302,14 @@ static void editEnd(ui_state_t *ui, bool apply, bool *sync_rtx)
     else if(isLive(id))
         itemSet(id, ui->v6_orig, sync_rtx);
     if((id == V_APCAL) || isPwrItem(id)) aprstx_cal(false);     /* tone / carrier off */
+#ifdef PLATFORM_RM08
+    if(apply && (id == V_VFODEC))
+    {
+        /* (the stored value: the list is not in that order) */
+        extern void ui_vfoDecTune(uint8_t vd, bool *sync_rtx);
+        ui_vfoDecTune(state.settings.vfo_dec, sync_rtx);
+    }
+#endif
     ui->v6_edit   = false;
     ui->v6_numlen = 0;
 }
@@ -2819,10 +2893,18 @@ void v6_menuDraw(ui_state_t *ui)
         snprintf(pos, sizeof(pos), cur ? "battery: charge %% only" : "battery: volts + charge %%");
     else if(sid == V_UTCOFS)
         snprintf(pos, sizeof(pos), "heure trames");
+    else if(sid == V_VFODEC)
+        snprintf(pos, sizeof(pos), "decoder on a VFO");
     else if(sid == V_AFSPEC)
         snprintf(pos, sizeof(pos), cur ? "audio spectrum on VFO" : "S-meter bar on VFO");
+    else if(sid == V_DECPOP)
+        snprintf(pos, sizeof(pos), (cur == 2) ? "frame sheet until EXIT" : (cur ? "frame sheet for 10 s" : "no sheet on a decoded frame"));
+    else if(sid == V_DECBIP)
+        snprintf(pos, sizeof(pos), cur ? "beep: frame on a VFO decoder" : "no beep on a decoded frame");
+    else if(sid == V_SCAN)
+        snprintf(pos, sizeof(pos), cur ? "scanning (this VFO)" : "marked channels: 0 in ChList");
     else if(sid == V_DUALW)
-        snprintf(pos, sizeof(pos), cur ? "other VFOs watched" : "VFO in use only");
+        snprintf(pos, sizeof(pos), cur ? "other VFO watched" : "VFO in use only");
     else if(sid == V_APRSBL)
         snprintf(pos, sizeof(pos), cur ? "light on squelch" : "light on frame only");
     else if(sid == V_APSEND)
@@ -3031,7 +3113,7 @@ void v6_menuDraw(ui_state_t *ui)
     /* the calibration items need the whole line for their explanation */
     bool longHint = (sid == V_FRCALI) || (sid == V_DMRCAL) || (sid == V_DBMV) || (sid == V_DBMU) ||
                     (sid == V_BATCAL) || (sid == V_SQLMES) || (sid == V_FLOCK) ||
-                    (sid == V_APRSFM) || (sid == V_APRSBL) || (sid == V_AFSPEC) || (sid == V_DUALW) ||
+                    (sid == V_APRSFM) || (sid == V_APRSBL) || (sid == V_AFSPEC) || (sid == V_DUALW) || (sid == V_SCAN) || (sid == V_DECBIP) || (sid == V_DECPOP) || (sid == V_VFODEC) ||
                     (sid == V_BATTXT) || ((sid >= V_KF1S) && (sid <= V_KP2L)) ||
                     (sid == V_MICG) || (sid == V_MICAGC) || (sid == V_AMBE) || (sid == V_MARGX) || (sid == V_MARGY) ||
                     (sid == V_APSEND) || (sid == V_APCALL) || (sid == V_APBCN) || (sid == V_APLVL) ||

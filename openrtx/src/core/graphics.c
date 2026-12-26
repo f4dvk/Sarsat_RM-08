@@ -540,6 +540,11 @@ void gfx_drawRect(point_t start, uint16_t width, uint16_t height, color_t color,
     }
 }
 
+#ifdef PLATFORM_RM08
+/* out of the fast half of the flash (linker script, _hot_end): 2.7 KB that
+ * only the clock face and the sky plot use */
+__attribute__((section(".coldtext")))
+#endif
 void gfx_drawCircle(point_t start, uint16_t r, color_t color)
 {
     int16_t f = 1 - r;

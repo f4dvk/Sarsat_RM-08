@@ -19,6 +19,7 @@
 #include <string.h>
 #include "protocols/DECODERS/decoder.h"
 #include "protocols/DECODERS/declog.h"
+#include "rtx/decoders.h"
 #include "protocols/DECODERS/aprs_rx.h"
 #include "protocols/DECODERS/aprs_parse.h"
 #include "protocols/DECODERS/aprs_tlm.h"
@@ -179,6 +180,14 @@ static bool hfFrame = false;
 
 static void onPacket(const uint8_t *ax25, int len, bool fixed, void *user);
 
+/* the live log is the one of another decoder when APRS runs beside it
+ * (RM-08, a decoder kept on a VFO): the frame is put aside */
+static void logPush(const declog_entry_t *e)
+{
+    if(declog_kind() == DEC_APRS) declog_push(e);
+    else                          declog_pushSide(DEC_APRS, e);
+}
+
 void dec_aprs_frameHf(const uint8_t *ax25, int len, bool fixed)
 {
     hfFrame = true;
@@ -216,7 +225,7 @@ static void onPacket(const uint8_t *ax25, int len, bool fixed, void *user)
         declog_init(&e, 0);
         declog_add(&e, DL_TITLE, "AX.25 %d bytes", len);
         declog_add(&e, DL_DIM, "not an APRS frame");
-        declog_push(&e);
+        logPush(&e);
         return;
     }
 
@@ -389,7 +398,7 @@ static void onPacket(const uint8_t *ax25, int len, bool fixed, void *user)
     if(in.text[0] != '\0')
         declog_addWrapped(&e, DL_TEXT, in.text);
 
-    declog_push(&e);
+    logPush(&e);
 }
 
 void dec_aprs_setFlat(bool flat)
@@ -429,7 +438,7 @@ static bool start(uint32_t rate)
     dcQ8 = 2048 << 8; prev = 0; deem = 0;
     agcDcQ8 = 2048 << 8; agcEnvQ4 = 50 << 4;
     lastHash = 0; lastTick = 0;
-    declog_status("listening 1200 Bd");
+    if(declog_kind() == DEC_APRS) declog_status("listening 1200 Bd");
     return true;
 }
 
@@ -508,7 +517,7 @@ static void feed(const int16_t *adc, size_t n)
         char s[48];
         snprintf(s, sizeof(s), "%s  %lu pkt  %lu bad", car ? "CARRIER" : "listen",
                  (unsigned long) nPkt, (unsigned long) bad);
-        declog_status(s);
+        if(declog_kind() == DEC_APRS) declog_status(s);
     }
 }
 

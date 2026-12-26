@@ -606,6 +606,20 @@ static uint32_t fnv(uint32_t h, const void *d, size_t n)
 /* what a VFO block shows, the level left out: it has its own drawing */
 static uint8_t meterRow(void);
 
+/* a decoder kept on the VFO in use (Display -> VfoDec): no STEP / SQL / BW
+ * line, what is under it moves up by its 16 rows, the last frame takes the
+ * place of the spectrum */
+#define VDEC_UP 16
+static bool vdecRow(uint8_t i)
+{
+    return (panel.decName[0] != '\0') && (i == panel.active);
+}
+static uint16_t rowYm(void)
+{
+    uint8_t r = meterRow();
+    return (uint16_t) (VFO_Y0 + r * VFO_ROW_H - (vdecRow(r) ? VDEC_UP : 0));
+}
+
 static uint32_t rowSig(uint8_t i)
 {
     uint32_t h = fnv(2166136261u, &panel.vfo[i], sizeof(rm08Vfo_t));
@@ -616,7 +630,10 @@ static uint32_t rowSig(uint8_t i)
         x |= 0x100u | ((panel.status == 2) ? 1u : 0u) | (panel.spectrum ? 2u : 0u)
            | ((uint32_t) panel.sql << 12) | (panel.stepHz << 16);
         h = fnv(h, &panel.toneHz, sizeof(panel.toneHz));
+        h = fnv(h, panel.decName, (size_t) ((const char *) &panel + sizeof(panel) - panel.decName));
     }
+    if((panel.decBgRow == (int8_t) i) && (panel.decBg[0] != '\0'))
+        h = fnv(h, panel.decBg, sizeof(panel.decBg));
     return fnv(h, &x, sizeof(x));
 }
 
@@ -906,7 +923,7 @@ static uint16_t meterColor(uint8_t i)
 /* S-meter of the VFO in use; from..to: only the segments that changed */
 static void drawMeter(uint8_t lit, uint8_t from, uint8_t to)
 {
-    uint16_t y = (uint16_t) (VFO_Y0 + meterRow() * VFO_ROW_H + METER_Y);
+    uint16_t y = (uint16_t) (rowYm() + METER_Y);
     for(uint8_t i = from; i < to; i++)
     {
         uint16_t c = meterColor(i);
@@ -925,7 +942,7 @@ static uint8_t   dbmApc   = 0;              /* the drive when last drawn */
 
 static void drawDbm(void)
 {
-    uint16_t y = (uint16_t) (VFO_Y0 + meterRow() * VFO_ROW_H + 62);
+    uint16_t y = (uint16_t) (rowYm() + 62);
     uint16_t bg = meterBg();
     char t[12];
     dbmOn    = (panel.status != 0);
@@ -1040,6 +1057,38 @@ static void drawTonePlate(uint16_t y)
              s, C_BG, C_AMBER);
 }
 
+/* The decoder kept on the VFO in use: its last frame under the meter, on
+ * two rows -- the short lines of the frame side by side while they fit the
+ * width (landscape: a block is 107 rows high and 320 wide). Drawn when a
+ * frame comes in only: out of the fast part of the flash. */
+COLD static void drawDecLines(uint16_t y, uint16_t bg)
+{
+    static const uint16_t dc[10] = { C_TEXT, C_CYAN, C_GREEN, C_LABEL, C_AMBER, C_DIM,
+                                     C_VIOLET, C_AMBER, C_GREEN, C_LABEL };
+    const uint16_t W = MAIN_W - 24;
+    char    row[60] = "", t[60];
+    uint8_t nr = 0, col = 5;
+    if(panel.decN == 0) snprintf(row, sizeof(row), "en ecoute...");
+    for(uint8_t k = 0; k <= panel.decN; k++)
+    {
+        bool last = (k >= panel.decN) || (k >= 4);
+        if(!last && (row[0] != '\0'))
+        {
+            snprintf(t, sizeof(t), "%s  %s", row, panel.decLine[k]);
+            if(textW(&UbuntuRegular9pt7b, t) <= W) { snprintf(row, sizeof(row), "%s", t); continue; }
+        }
+        if(row[0] != '\0')
+        {
+            drawText(16, (uint16_t) (y + nr * 16), W, (uint16_t) (16 - nr), &UbuntuRegular9pt7b, 13,
+                     row, dc[(col < 10) ? col : 0], bg);
+            if(++nr >= 2) return;
+        }
+        if(last) return;
+        snprintf(row, sizeof(row), "%s", panel.decLine[k]);
+        col = panel.decCol[k];
+    }
+}
+
 static void drawVfo(uint8_t i)
 {
     const rm08Vfo_t *v = &panel.vfo[i];
@@ -1119,23 +1168,46 @@ static void drawVfo(uint8_t i)
                  (unsigned long) (o / 1000000u), (unsigned long) ((o % 1000000u) / 1000u));
     }
     char mem[20];
-    if(v->mr) snprintf(mem, sizeof(mem), "M%u %s", (unsigned) v->chan, v->name);
+    if(v->sweep)   snprintf(mem, sizeof(mem), "scan en cours");
+    else if(v->mr) snprintf(mem, sizeof(mem), "M%u %s", (unsigned) v->chan, v->name);
     else      snprintf(mem, sizeof(mem), "VFO");
+
+    bool vdec = vdecRow(i);
+    if(vdec)
+    {
+        m = panel.decName;
+        y = (uint16_t) (y - VDEC_UP);
+    }
+    else if((panel.decBgRow == (int8_t) i) && (panel.decBg[0] != '\0'))
+        m = panel.decBg;
 
     if(act)
     {
         uint16_t x = 16;
+        if(!vdec)
+        {
         if(panel.stepHz % 1000u)
             snprintf(s, sizeof(s), "%lu.%luK", (unsigned long) (panel.stepHz / 1000u),
                      (unsigned long) ((panel.stepHz % 1000u) / 100u));
         else
             snprintf(s, sizeof(s), "%luK", (unsigned long) (panel.stepHz / 1000u));
+        /* while it scans the step means nothing: its place says the channel
+         * it is on, of how many ("SCAN 3/12"). The badge in the top corner
+         * ran over the digits of the frequency (user, 20/12/2026) */
+        if(v->scan)
+        {
+            char sc[12];
+            snprintf(sc, sizeof(sc), "%u/%u", (unsigned) v->scanAt, (unsigned) v->scanN);
+            x = labelValue(x, (uint16_t) (y + 46), "SCAN", sc, C_AMBER, bg);
+        }
+        else
         x = labelValue(x, (uint16_t) (y + 46), "STEP", s, C_AMBER, bg);
         snprintf(s, sizeof(s), "%u", (unsigned) panel.sql);
         x = labelValue(x, (uint16_t) (y + 46), "SQL", s, C_CYAN, bg);
         x = labelValue(x, (uint16_t) (y + 46), "BW", v->wide ? "25K" : "12.5K", C_VIOLET, bg);
         s[0] = v->pwr; s[1] = '\0';
         labelValue(x, (uint16_t) (y + 46), "PWR", s, C_AMBER, bg);
+        }
 
         /* second line: the mode and the shift, then the channel. The name
          * of a channel comes first: FM, the usual mode, is left out, and if
@@ -1143,8 +1215,12 @@ static void drawVfo(uint8_t i)
          * (user, 19/12/2026: the name was cut on the VFO in use) */
         x = 16;
         uint16_t lim = MAIN_W - 90;                 /* the level in dBm sits right of it */
-        if(v->mode == 0) snprintf(s, sizeof(s), "%s", sh);
-        else             snprintf(s, sizeof(s), "%s %s", m, sh);
+        /* a decoder kept on the VFO: its name, then the channel -- the shift
+         * left no room for the name, and nothing is transmitted while it
+         * decodes */
+        if(vdec)              snprintf(s, sizeof(s), "%s", m);
+        else if(v->mode == 0) snprintf(s, sizeof(s), "%s", sh);
+        else                  snprintf(s, sizeof(s), "%s %s", m, sh);
         if(s[0] != '\0')
         {
             w = textW(&UbuntuRegular9pt7b, s);
@@ -1155,7 +1231,7 @@ static void drawVfo(uint8_t i)
         if(x < lim)
         {
             const char *txt = mem;
-            if((v->mr != 0) && (v->name[0] != '\0') &&
+            if(!v->sweep && (v->mr != 0) && (v->name[0] != '\0') &&
                (textW(&UbuntuRegular9pt7b, mem) > (uint16_t) (lim - x)))
                 txt = v->name;
             drawText(x, (uint16_t) (y + 62), (uint16_t) (lim - x), 16, &UbuntuRegular9pt7b, 13,
@@ -1182,8 +1258,25 @@ static void drawVfo(uint8_t i)
     }
     bool tone = tx && (panel.toneHz != 0);
     if(v->aprs && act && !tone)
-        drawText(MAIN_W - 32, (uint16_t) (y + 4), 29, 12, &UbuntuRegular6pt7b, 9, "APRS", C_MAGENTA, bg);
+        drawText(MAIN_W - 32, (uint16_t) (VFO_Y0 + i * VFO_ROW_H + 4), 29, 12, &UbuntuRegular6pt7b, 9, "APRS", C_MAGENTA, bg);
     if(tone) drawTonePlate(y);
+    if(vdec) drawDecLines((uint16_t) (y + 89), bg);
+
+    /* it scans the memory channels (never the APRS VFO: the same places) */
+    if(v->scan)
+    {
+        /* with the channel it is on, of how many: "SCAN 3/12" */
+        char sc[16];
+        snprintf(sc, sizeof(sc), "SCAN %u/%u", (unsigned) v->scanAt, (unsigned) v->scanN);
+        uint16_t sw = textW(&UbuntuRegular6pt7b, sc);
+        if(sw > 70) sw = 70;
+        if(!act)
+        {
+            fill((uint16_t) (MAIN_W - 12 - sw), (uint16_t) (y + 62), (uint16_t) (sw + 6), 15, C_AMBER);
+            drawText((uint16_t) (MAIN_W - 9 - sw), (uint16_t) (y + 65), sw, 12, &UbuntuRegular6pt7b, 9,
+                     sc, C_BG, C_AMBER);
+        }
+    }
 
     /* the reception: on the VFO in use, or on the one the watch plays */
     if(i != meterRow()) return;
@@ -1266,7 +1359,7 @@ static void line(int16_t x0, int16_t y0, int16_t x1, int16_t y1, uint16_t t, uin
  * degrees, longer on the four points, N in amber on top, and a needle from
  * the centre towards the bearing with an arrow head.
  */
-static void drawCompass(int16_t cx, int16_t cy, int16_t r, uint16_t brg)
+COLD static void drawCompass(int16_t cx, int16_t cy, int16_t r, uint16_t brg)
 {
     for(int32_t a = 0; a < 360; a += 3)
         dot((int16_t) (cx + (r * isin(a)) / 1024), (int16_t) (cy - (r * isin(a + 90)) / 1024), 1, C_LABEL);
@@ -1341,9 +1434,13 @@ COLD static void drawPopup(bool full, const uint8_t *fb)
 
         /* header: navy plate, magenta frame with cut corners */
         fill(0, POP_HDR_Y, POP_W, POP_HDR_H, C_NAVY);
-        cutFrame(POP_HDR_Y, POP_HDR_H, C_MAGENTA);
+        cutFrame(POP_HDR_Y, POP_HDR_H, pop.dec ? C_AMBER : C_MAGENTA);
 
-        /* symbol of the station, from the RD-55 screen, x2 */
+        /* symbol of the station, from the RD-55 screen, x2 (a frame of a
+         * decoder has none: its texts start at the left) */
+        const uint16_t x0 = pop.dec ? 10 : 58;
+        if(!pop.dec)
+        {
         uint16_t ibg = fbPalette[fb[30 * CONFIG_SCREEN_WIDTH + 4]];
         window(8, POP_HDR_Y + 3, 8 + 43, POP_HDR_Y + 3 + 43);
         for(uint16_t r = 0; r < 44; r++)
@@ -1352,6 +1449,7 @@ COLD static void drawPopup(bool full, const uint8_t *fb)
                 uint16_t v = fbPalette[fb[(28 + r / 2) * CONFIG_SCREEN_WIDTH + 7 + c / 2]];
                 pixel((v == ibg) ? C_NAVY : v);
             }
+        }
 
         /* callsign, frame type, repeats, level: the count and the level
          * first, the callsign and the type get what is left of their line */
@@ -1372,8 +1470,8 @@ COLD static void drawPopup(bool full, const uint8_t *fb)
             drawText(xk, POP_HDR_Y + 30, w, 16, &UbuntuRegular9pt7b, 13, s, C_GREEN, C_NAVY);
             xk = (uint16_t) (xk - 6);
         }
-        fitText(58, POP_HDR_Y + 2, (uint16_t) (xc - 58), 28, 0, pop.call, C_TEXT, C_NAVY);
-        uint16_t wk = (uint16_t) (xk - 58);
+        fitText(x0, POP_HDR_Y + 2, (uint16_t) (xc - x0), 28, 0, pop.call, C_TEXT, C_NAVY);
+        uint16_t wk = (uint16_t) (xk - x0);
         if(pop.digi[0] != '\0')
         {
             /* the digipeater repeated this frame: in green, after its type,
@@ -1383,11 +1481,11 @@ COLD static void drawPopup(bool full, const uint8_t *fb)
             if(w < wk)
             {
                 wk = (uint16_t) (wk - w);
-                drawText((uint16_t) (58 + wk + 8), POP_HDR_Y + 30, (uint16_t) (w - 8), 16,
+                drawText((uint16_t) (x0 + wk + 8), POP_HDR_Y + 30, (uint16_t) (w - 8), 16,
                          &UbuntuRegular9pt7b, 13, s, C_GREEN, C_NAVY);
             }
         }
-        fitText(58, POP_HDR_Y + 30, wk, 16, 2, pop.kind, C_MAGENTA, C_NAVY);
+        fitText(x0, POP_HDR_Y + 30, wk, 16, 2, pop.kind, pop.dec ? C_AMBER : C_MAGENTA, C_NAVY);
 
         /* the details, seven lines; the compass on their right when the
          * position of the station is known */
@@ -1399,7 +1497,9 @@ COLD static void drawPopup(bool full, const uint8_t *fb)
         if(pop.hasGeo) drawGeoCol((uint16_t) (POP_W - 91), POP_LY, pop.brg, pop.dist_m);
 
         fill(0, POP_FOOT_Y, POP_W, 1, C_LINE);
-        drawText(POP_W - 84, POP_FOOT_Y + 3, 78, 14, &UbuntuRegular6pt7b, 10, "MENU: LIST", C_LABEL, C_BG);
+        /* a frame of a decoder: the keys that act on its sheet */
+        drawText(POP_W - 84, POP_FOOT_Y + 3, 78, 14, &UbuntuRegular6pt7b, 10,
+                 pop.dec ? "EXIT <> U/D" : "MENU: LIST", C_LABEL, C_BG);
         popCountdown(0, 16);
         shownLeft = pop.left;
     }
@@ -2065,7 +2165,9 @@ static void drawChList(bool part)
         if(tab != NULL) { *tab = '\0'; fq = tab + 1; }
         if(sel || part) fill(2, y, DW - 4, DEC_PITCH, bg);
         if(sel) fill(2, y, 3, DEC_PITCH, dec.accent);
-        drawText(9, (uint16_t) (y + 3), 24, 13, &UbuntuRegular6pt7b, 10, dec.tag[i], C_DIM, bg);
+        /* its number in amber: a channel of the scan list */
+        drawText(9, (uint16_t) (y + 3), 24, 13, &UbuntuRegular6pt7b, 10, dec.tag[i],
+                 dec.tagColor[i] ? dec.tagColor[i] : C_DIM, bg);
         drawText(36, y, DW - 36 - 96, DEC_LH, decFont, DEC_LB, name, sel ? C_TEXT : C_LABEL, bg);
         uint16_t w = textW(decFont, fq);
         if(w > 90) w = 90;

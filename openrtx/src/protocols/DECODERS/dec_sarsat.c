@@ -34,6 +34,14 @@ uint32_t sarsat_getSeq(void)
     return report.seq;
 }
 
+/* beacons decoded since the radio was switched on (the sequence above
+ * starts again at each start of the decoder) */
+static uint32_t nBeacons = 0;
+uint32_t sarsat_getCount(void)
+{
+    return nBeacons;
+}
+
 /* Frame into the cross-mode history (HISTO): the SARSAT screen keeps its own
  * report, so the entry is built here from the result lines. Key = hex ID
  * hash: a beacon repeating every 50 s refreshes its entry. */
@@ -74,6 +82,7 @@ static void publish(enum sarsat_event ev)
     {
         const sarsat_result_t *r = &engine->result;
         report.seq       = engine->result_seq;
+        nBeacons++;
         report.repeat    = (ev == SARSAT_EV_REPEAT);
         report.decodedAt = (uint32_t) getTick();
         report.rssi      = lvl;

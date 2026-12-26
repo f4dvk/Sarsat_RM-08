@@ -1546,6 +1546,17 @@ const channel_t *rm08_otherCh(void)
     return (oc->mode == OPMODE_FM) ? oc : NULL;
 }
 
+const channel_t *rm08_otherChAny(void)
+{
+    const channel_t *oc = &last_state.vfo_other.ch;
+    if(last_state.vfo_other.mr == 1)
+    {
+        const channel_t *m = rm08OtherMem(last_state.vfo_other.chan);
+        if(m != NULL) oc = m;
+    }
+    return oc;
+}
+
 freq_t rm08_otherRx(void)
 {
     const channel_t *oc = rm08_otherCh();
@@ -1562,6 +1573,330 @@ bool ui_afspecShown(void)
     uint8_t sc = state.ui_screen;
     return (sc == MAIN_VFO) || (sc == MAIN_MEM) || (sc == MAIN_VFO_INPUT);
 }
+
+/*
+ * A decoder kept on VFO A or B (Display -> VfoDec, user 19/12/2026). While that VFO is the one in use on the main screen the
+ * receiver runs the decoder there, with its filters and its audio tap, as
+ * the decoder screen does -- but the screen stays the one of the VFOs, the
+ * last frame under the frequency. Anything else (the other VFO, a menu, a
+ * mode) and the VFO is back in FM; nothing of it is saved.
+ */
+static const uint8_t vfoDecKinds[7] = { DEC_APRS, DEC_POCSAG, DEC_SONDE, DEC_ISM,
+                                        DEC_MARINE, DEC_ACARS, DEC_SARSAT };
+static const char *const vfoDecNames[7] = { "APRS", "POCSAG", "SONDE", "ISM", "MARINE", "ACARS",
+                                            "SARSAT" };
+/* settings.vfo_dec: 1..6 on A, 7..12 on B, then SARSAT, added later: 13 on
+ * A, 14 on B (the values already stored keep their meaning) */
+#define VFODEC_MAX 14
+static uint8_t vdVfo(uint8_t vd) { return (vd <= 12) ? (uint8_t) ((vd - 1) / 6) : (uint8_t) (vd - 13); }
+static uint8_t vdIdx(uint8_t vd) { return (vd <= 12) ? (uint8_t) ((vd - 1) % 6) : 6; }
+static uint32_t vfoDecSar0 = 0;         /* SARSAT: beacons counted when it started */
+
+static long long vdPttT = -100000;      /* last time the PTT was seen */
+void ui_vfoDecOff(bool *sync_rtx)
+{
+    if(state.vfo_dec_bg) { state.vfo_dec_bg = false; *sync_rtx = true; }
+    if(!state.vfo_dec_on) return;
+    state.vfo_dec_on = false;
+    if(state.channel.mode == OPMODE_DECODER)
+    {
+        state.channel.mode = OPMODE_FM;
+        state.txDisable    = false;
+        *sync_rtx = true;
+    }
+}
+
+bool ui_scanOn(uint8_t *vfo);
+
+static void vfoDecSync(bool *sync_rtx)
+{
+    uint8_t vd = state.settings.vfo_dec;
+    uint8_t sc = state.ui_screen;
+    uint8_t sv = 0;
+    /* the VFO scans the memory channels: its decoder is put aside meanwhile */
+    bool    scan = ui_scanOn(&sv) && (vd >= 1) && (vd <= VFODEC_MAX) && (sv == vdVfo(vd));
+    bool want = ((sc == MAIN_VFO) || (sc == MAIN_MEM) || (sc == MAIN_VFO_INPUT)) &&
+                (vd >= 1) && (vd <= VFODEC_MAX) && !state.sat_on &&
+                ((state.settings.vfo_sel & 1u) == vdVfo(vd)) && !scan;
+    /* the other VFO in use (user, 20/12/2026): the receiver stays on the VFO
+     * of the decoder, the VFO in use is watched (threads.c), a scan on it
+     * goes on (slower in the band of the decoder). The PTT gives the
+     * receiver back to the VFO in use, until 2.5 s after the end of the
+     * transmission */
+    {
+        long long tn = getTick();
+        if(platform_getPttStatus() || state.tone_key) vdPttT = tn;
+        bool bg = ((sc == MAIN_VFO) || (sc == MAIN_MEM) || (sc == MAIN_VFO_INPUT)) &&
+                  (vd >= 1) && (vd <= VFODEC_MAX) && !state.sat_on &&
+                  ((state.settings.vfo_sel & 1u) != vdVfo(vd)) &&
+                  !scan && (state.channel.mode == OPMODE_FM) &&
+                  ((tn - vdPttT) >= 2500) &&
+                  (rm08_vfoChAbs(&state, vdVfo(vd))->mode == OPMODE_FM);
+        if(bg)
+        {
+            uint8_t kind = vfoDecKinds[vdIdx(vd)];
+            if(state.vfo_dec_on) ui_vfoDecOff(sync_rtx);
+            if(!state.vfo_dec_bg || (state.decoder != kind))
+            {
+                state.vfo_dec_bg = true;
+                state.decoder    = kind;
+                state.ism_scan   = false;
+                vfoDecSar0       = sarsat_getCount();
+                *sync_rtx = true;
+            }
+            return;
+        }
+        if(state.vfo_dec_bg) { state.vfo_dec_bg = false; *sync_rtx = true; }
+    }
+    if(!want)
+    {
+        ui_vfoDecOff(sync_rtx);
+        return;
+    }
+    uint8_t kind = vfoDecKinds[vdIdx(vd)];
+    bool dec = (state.channel.mode == OPMODE_DECODER);
+    if((state.channel.mode == OPMODE_FM) || (state.vfo_dec_on && dec && (state.decoder != kind)))
+    {
+        state.channel.mode = OPMODE_DECODER;
+        state.decoder      = kind;
+        state.ism_scan     = false;
+        state.txDisable    = true;
+        state.vfo_dec_on           = true;
+        vfoDecSar0         = sarsat_getCount();
+        *sync_rtx = true;
+    }
+}
+
+
+#ifdef PLATFORM_RM08
+/* ------------------------------------------------------------------------
+ * Scan of the memory channels marked for it (channel_t.scanList_index, one
+ * list; user, 20/12/2026). It runs on ONE VFO, the one in use when it is
+ * started, and goes on when another VFO is taken: that VFO is then stepped
+ * through the list as a watched VFO, at the pace of the watch.
+ *   - the VFO in use: a channel every SCAN_FAST ms, SCAN_SHARED when its
+ *     chip also looks at other frequencies (another VFO or APRS in the same
+ *     band: they would never be read otherwise);
+ *   - a VFO not in use: the next channel once the watch has looked at this
+ *     one and found it quiet (radio_rm08Looked).
+ * A signal keeps the channel; the scan goes on SCAN_RESUME after its end.
+ * Anything received elsewhere (another VFO, an APRS frame held) makes it
+ * wait. The PTT on the scanning VFO, a channel chosen by hand or VFO/MR
+ * stop it. Never on the VFO kept for APRS.
+ * --------------------------------------------------------------------- */
+#define SCAN_MAX     200
+#define SCAN_RESUME  3000
+#define SCAN_CONFIRM 1500        /* a carrier found: that long to hear it (its tone) */
+
+/* (since the evening of 20/12/2026: the channels are probed by the radio
+ * driver -- radio_RM08.c, scanStep: the level of each one, a few
+ * milliseconds, as the fast scan of the F4HWN firmware -- and the scanning
+ * VFO only moves to a channel where a carrier was confirmed. The screen
+ * shows the channel being probed.) */
+extern freq_t  *radio_rm08ScanBuf(void);
+extern void     radio_rm08ScanGo(uint8_t n, uint8_t at);
+extern void     radio_rm08ScanStop(void);
+extern int16_t  radio_rm08ScanTake(void);
+extern uint8_t  radio_rm08ScanAt(void);
+
+static uint8_t   scList[SCAN_MAX];
+static uint8_t   scN = 0, scAt = 0, scVfo = 0;
+static bool      scOn = false;
+static bool      scRunning = false;     /* the driver probes */
+static uint8_t   scShown = 0;           /* the channel on the screen while it does */
+static freq_t    scKey = 0;             /* where the scanning VFO was left */
+static long long scSig = -100000, scDraw = 0;
+static bool      scStill = false;       /* it probes and the channel shown does not move */
+
+bool ui_scanOn(uint8_t *vfo)
+{
+    if(vfo) *vfo = scVfo;
+    return scOn;
+}
+
+void ui_scanStop(void)
+{
+    scOn      = false;
+    scRunning = false;
+    radio_rm08ScanStop();
+}
+
+/* the VFO may scan: A or B, not the one kept for APRS */
+static bool scanVfoOk(uint8_t vfo)
+{
+    if(vfo > 1) return false;
+    if(state.sat_on) return false;
+    if(state.settings.aprs_vfo == (uint8_t) (vfo + 1)) return false;
+    return true;
+}
+
+/* 0: the scanning VFO is the one in use, 1: it is the other one */
+static uint8_t scanD(uint8_t vfo)
+{
+    uint8_t sel = (uint8_t) (((state.settings.vfo_sel <= 2) ? state.settings.vfo_sel : 0) & 1u);
+    return ((vfo & 1u) != sel) ? 1 : 0;
+}
+
+/* the frequency of the scanning VFO, d places after the one in use */
+static freq_t scanFreq(uint8_t d)
+{
+    return (d == 0) ? state.channel.rx_frequency : rm08_vfoCh(&state, d)->rx_frequency;
+}
+
+bool ui_scanStart(uint8_t vfo)
+{
+    if(!scanVfoOk(vfo)) return false;
+    uint8_t  d   = scanD(vfo);
+    /* where that VFO is now: the scan starts after it when it is in the list */
+    uint16_t here = 0xFFFF;
+    if(d == 0)
+    {
+        if((state.ui_screen == MAIN_MEM) || (ui_state.last_main_state == MAIN_MEM))
+            here = state.channel_index;
+    }
+    else
+    {
+        const vfoMem_t *v = &state.vfo_other;
+        if(v->mr == 1) here = v->chan;
+    }
+    ui_scanStop();
+    freq_t  *hz = radio_rm08ScanBuf();
+    uint16_t n  = cps_rd55_channelCount();
+    scN  = 0;
+    scAt = 0;
+    bool at = false;
+    for(uint16_t pos = 0; (pos < n) && (pos < 250) && (scN < SCAN_MAX); pos++)
+    {
+        channel_t ch;
+        if(cps_readChannel(&ch, pos) != 0) continue;
+        if((ch.scanList_index == 0) || (ch.mode != OPMODE_FM)) continue;
+        if(pos == here) { scAt = scN; at = true; }
+        hz[scN]       = ch.rx_frequency;
+        scList[scN++] = (uint8_t) pos;
+    }
+    if(scN == 0) return false;
+    if(!at) scAt = (uint8_t) (scN - 1);     /* the first channel of the list first */
+    scVfo     = vfo;
+    scOn      = true;
+    scRunning = false;
+    scShown   = scAt;
+    scKey     = scanFreq(d);
+    scSig     = -100000;
+    return true;
+}
+
+/* a carrier on channel scAt of the list: the scanning VFO goes there */
+static void scanGoTo(uint8_t d, bool *sync_rtx)
+{
+    uint16_t pos = scList[scAt];
+    if(d == 0)
+    {
+        /* (a decoder kept on the VFO is put aside first: the frequency
+         * saved is an FM one) */
+        ui_vfoDecOff(sync_rtx);
+        channel_t keep = state.channel;
+        bool      mem  = (state.ui_screen == MAIN_MEM);
+        state.bank_enabled = false;
+        if(_ui_fsm_loadChannel((int16_t) pos, sync_rtx) != -1)
+        {
+            if(!mem)
+            {
+                state.vfo_channel = keep;
+                state.ui_screen   = MAIN_MEM;
+            }
+        }
+    }
+    else
+    {
+        /* the other VFO: on that memory channel (rm08_otherCh reads it) */
+        vfoMem_t *v = &state.vfo_other;
+        v->mr   = 1;
+        v->chan = pos;
+        *sync_rtx = true;
+    }
+    scKey = scanFreq(d);
+    redraw_needed = true;
+}
+
+static void scanTick(bool *sync_rtx)
+{
+    extern freq_t radio_rm08Held(void);
+    extern freq_t radio_rm08Heard(void);
+    if(!scOn) return;
+    if(!scanVfoOk(scVfo) || (scN == 0)) { ui_scanStop(); return; }
+    long long now = getTick();
+    uint8_t   sc  = state.ui_screen;
+    bool      mainScr = (sc == MAIN_VFO) || (sc == MAIN_MEM);
+    uint8_t   d   = scanD(scVfo);
+    bool      ptt = platform_getPttStatus() || state.tone_key;
+
+    /* the PTT on the scanning VFO, or that VFO taken elsewhere by hand (a
+     * frequency, VFO/MR, another channel): over */
+    if((d == 0) && ptt) { ui_scanStop(); return; }
+    freq_t f = scanFreq(d);
+    if(mainScr && (f != scKey)) { ui_scanStop(); return; }
+
+    /* a carrier confirmed by the driver (it has stopped there) */
+    int16_t hit = radio_rm08ScanTake();
+    if((hit >= 0) && (hit < (int16_t) scN))
+    {
+        scRunning = false;
+        scAt      = (uint8_t) hit;
+        scShown   = scAt;
+        scanGoTo(d, sync_rtx);
+        /* heard within SCAN_CONFIRM (a wrong tone never is), else on again */
+        scSig = now - (SCAN_RESUME - SCAN_CONFIRM);
+        return;
+    }
+
+    /* the scanning VFO is heard, where it is: the scan waits, and goes on
+     * SCAN_RESUME after the end */
+    freq_t h = radio_rm08Heard();
+    if((h == f) || ((d != 0) && (radio_rm08Held() == f))) scSig = now;
+
+    /* in a menu, a mode, the frequency entry: it waits too */
+    bool want = mainScr && !ptt && ((now - scSig) >= SCAN_RESUME);
+    if(want && !scRunning)
+    {
+        radio_rm08ScanGo(scN, (uint8_t) ((scAt + 1u) % scN));
+        scRunning = true;
+        scDraw    = now;
+    }
+    else if(!want && scRunning)
+    {
+        radio_rm08ScanStop();
+        scRunning = false;
+        scShown   = scAt;
+        redraw_needed = true;
+    }
+    /* the channels are seen going by, ten times a second at most */
+    if(scRunning && ((now - scDraw) >= 100))
+    {
+        uint8_t a = radio_rm08ScanAt();
+        if((a < scN) && (a != scShown))
+        {
+            scShown = a;
+            scDraw  = now;
+            redraw_needed = true;
+        }
+    }
+    /* nothing moves on the screen (one channel, a chip that waits): said so */
+    bool still = scRunning && ((now - scDraw) >= 1500);
+    if(still != scStill)
+    {
+        scStill = still;
+        redraw_needed = true;
+    }
+}
+#endif
+
+/* The sheet of a frame of the decoder kept on a VFO (Display -> DecPop;
+ * user, 20/12/2026): until when (0 none, -1 until EXIT) and which frame of
+ * the list, 0 the newest. It goes before the sheet of an APRS station. */
+#define DECPOP_MS 10000
+static long long decPopUntil = 0;
+static uint8_t   decPopAt    = 0;
+static uint8_t   decPopSkip  = 0;       /* lines of that frame scrolled away */
 
 /* The main screen of the RM-08: its VFOs, drawn by the display driver
  * (the one shown is vfo_sel, vfo_other the next one, vfo_third the one after,
@@ -1589,8 +1924,25 @@ static void rm08Panel(void)
     bool    popA = (ui_state.aprs_pop_until != 0) && (now < ui_state.aprs_pop_until) && !tx;
     bool    tone = last_state.tone_key && tx;
 
+    /* the sheet of a frame of the decoder kept on a VFO: before the APRS one */
+    bool popD = false;
+    if(main && (decPopUntil != 0) && !tx && !tone)
+    {
+        extern bool ui_rm08DecPop(rm08Pop_t *o, uint8_t kind, const char *name, uint8_t *at,
+                                   uint8_t *skip, uint8_t left);
+        uint8_t left = 16;
+        if(decPopUntil > 0)
+        {
+            long long l = decPopUntil - now;
+            left = (l <= 0) ? 0 : (uint8_t) ((16 * l + DECPOP_MS - 1) / DECPOP_MS);
+        }
+        popD = ui_rm08DecPop(rm08_popBuf(), last_state.decoder,
+                              vfoDecNames[vdIdx(last_state.settings.vfo_dec)], &decPopAt, &decPopSkip,
+                              left);
+        if(popD) p.popup = true;
+    }
     /* the station sheet of a received APRS frame, full screen */
-    if(main && popA && !tone)
+    if(main && popA && !tone && !popD)
     {
         extern bool ui_rm08Pop(ui_state_t *ui, rm08Pop_t *o);
         if(ui_rm08Pop(&ui_state, rm08_popBuf())) p.popup = true;
@@ -1637,11 +1989,32 @@ static void rm08Panel(void)
         rm08Vfo(&p.vfo[sel ^ 1u], oc,
                  last_state.vfo_other.mr == 1, last_state.vfo_other.chan);
     }
+    /* the scan probes: the channel it is on, on the scanning VFO (that VFO
+     * itself stays where it was until a carrier is found) */
+    if(scOn && scRunning && (scVfo <= 1) && (scShown < scN) && !input)
+    {
+        static channel_t sch;
+        static uint16_t  schPos = 0xFFFF;
+        uint16_t pos = scList[scShown];
+        if((pos == schPos) || (cps_readChannel(&sch, pos) == 0))
+        {
+            schPos = pos;
+            rm08Vfo(&p.vfo[scVfo], &sch, true, pos);
+        }
+        else schPos = 0xFFFF;
+        p.vfo[scVfo].sweep = scStill ? 1 : 0;
+    }
     {
         extern bool   radio_rm08WatchOn(void);
         extern freq_t radio_rm08Heard(void);
         uint8_t a = last_state.settings.aprs_vfo;
         if((a >= 1) && (a <= 3)) p.vfo[a - 1].aprs = 1;
+        if(scOn && (scVfo <= 1))
+        {
+            p.vfo[scVfo].scan   = 1;
+            p.vfo[scVfo].scanAt = (uint8_t) (scShown + 1u);
+            p.vfo[scVfo].scanN  = scN;
+        }
         p.dual = radio_rm08WatchOn();
         /* the watch plays another VFO than the one in use: marked (never
          * while transmitting: the meter shows the power of the VFO in use) */
@@ -1650,11 +2023,83 @@ static void rm08Panel(void)
         /* the main frequency itself (the squelch of the VFO in use is
          * open): no other row, even when the other VFO is on the same
          * frequency -- its block took the meter (RM-08, user 2026-12-14) */
-        if(h == last_state.channel.rx_frequency) h = 0;
+        /* (a decoder on the other VFO: the VFO in use is then a watched one) */
+        if((h == last_state.channel.rx_frequency) && !last_state.vfo_dec_bg) h = 0;
         for(uint8_t i = 0; (i < 3) && (h != 0); i++)
-            if((i != sel) && (p.vfo[i].rxHz == h)) { p.vfo[i].heard = 1; p.rxRow = (int8_t) i; }
+            if(((i != sel) || last_state.vfo_dec_bg) && (p.vfo[i].rxHz == h))
+            { p.vfo[i].heard = 1; p.rxRow = (int8_t) i; }
+    }
+    /* the decoder runs on the VFO that is not in use: its name on that VFO */
+    p.decBgRow = -1;
+    if(last_state.vfo_dec_bg)
+    {
+        uint8_t vd = last_state.settings.vfo_dec;
+        p.decBgRow = (int8_t) vdVfo(vd);
+        snprintf(p.decBg, sizeof(p.decBg), "%s", vfoDecNames[vdIdx(vd)]);
     }
     p.stepHz = freq_steps[v6_stepIdx(&last_state)];   /* 26-30 MHz: their own */
+    if(last_state.vfo_dec_on && (last_state.channel.mode == OPMODE_DECODER))
+    {
+        static declog_entry_t top;      /* 250 bytes: not on the stack */
+        uint32_t total = 0;
+        uint8_t  vd = last_state.settings.vfo_dec;
+        snprintf(p.decName, sizeof(p.decName), "%s", vfoDecNames[vdIdx(vd)]);
+        /* SARSAT keeps its own report: the beacon is read in the history,
+         * once one came in since the decoder started on this VFO */
+        if(last_state.decoder == DEC_SARSAT)
+        {
+            static declog_histItem_t sar;
+            static uint32_t sarSeq = 0;
+            static bool     sarOk  = false;
+            static uint16_t sarN   = 0;         /* times this beacon came in */
+            static char     sarId[DECLOG_CHARS];
+            uint32_t sq = sarsat_getCount();
+            if(sq == vfoDecSar0) { sarOk = false; sarN = 0; sarId[0] = '\0'; }
+            else if(sq != sarSeq)
+            {
+                sarOk = false;
+                uint8_t n = declog_histCount();
+                for(uint8_t k = 0; (k < n) && !sarOk; k++)
+                    sarOk = declog_histAt(k, &sar) && (sar.kind == DEC_SARSAT);
+                /* (not in the history yet: asked again at the next frame) */
+                if(sarOk)
+                {
+                    bool same = (strncmp(sarId, sar.e.line[0], sizeof(sarId)) == 0);
+                    sarN = same ? (uint16_t) (sarN + (sq - sarSeq)) : 1;
+                    snprintf(sarId, sizeof(sarId), "%s", sar.e.line[0]);
+                    sarSeq = sq;
+                }
+            }
+            p.decCount = (uint16_t) (sq - vfoDecSar0);
+            if(sarOk)
+            {
+                /* the ID with the times it came in, the position next (user,
+                 * 19/12/2026), then what is left of the report */
+                snprintf(p.decLine[0], sizeof(p.decLine[0]), "%.19s x%u", sar.e.line[0], (unsigned) sarN);
+                p.decCol[0] = sar.e.color[0];
+                p.decN = 1;
+                for(uint8_t pass = 0; pass < 2; pass++)
+                    for(uint8_t k = 1; (k < sar.e.nlines) && (k < DECLOG_LINES) && (p.decN < 4); k++)
+                    {
+                        if(sar.e.line[k][0] == '\0') continue;
+                        if((sar.e.color[k] == DL_POS) != (pass == 0)) continue;
+                        snprintf(p.decLine[p.decN], sizeof(p.decLine[0]), "%s", sar.e.line[k]);
+                        p.decCol[p.decN++] = sar.e.color[k];
+                    }
+            }
+        }
+        else
+        if((declog_kind() == last_state.decoder) && declog_getTop(&top, &total))
+        {
+            p.decCount = (uint16_t) total;
+            for(uint8_t k = 0; (k < top.nlines) && (k < DECLOG_LINES) && (p.decN < 4); k++)
+            {
+                if(top.line[k][0] == '\0') continue;
+                snprintf(p.decLine[p.decN], sizeof(p.decLine[0]), "%s", top.line[k]);
+                p.decCol[p.decN++] = top.color[k];
+            }
+        }
+    }
     p.sql    = last_state.settings.sqlLevel;
 
     /* left of the status bar, where the "VFO A" tab used to be (user,
@@ -1838,6 +2283,12 @@ static bool _ui_modeActivity(void)
     if(s != sar)  { sar = s;  act = true; }
     s = sstv_getView()->lines;
     if(s != sstv) { sstv = s; act = true; }
+#ifdef PLATFORM_RM08
+    /* APRS decoded beside the decoder kept on a VFO */
+    static uint32_t side = 0;
+    s = declog_sideSeq();
+    if(s != side) { side = s; act = true; }
+#endif
     /* whatever the mode: a frame of the background APRS in FM lights the
      * screen like one of a decoder mode (user, 19/12/2026) */
     return act;
@@ -1879,6 +2330,25 @@ static void _ui_aprsTick(long long now)
      * left (declog_attach), which used to arm a pop-up with nothing to show
      * -- on the RM-08 the RD-55 VFO screen for the pop-up time (user,
      * 2026-12-06, between decoder tests) */
+#ifdef PLATFORM_RM08
+    /* an APRS frame decoded beside the decoder kept on a VFO (Display ->
+     * VfoDec): its station sheet, as in FM */
+    {
+        static uint32_t sideSeen = 0;
+        uint32_t ss = declog_sideSeq();
+        if(ss != sideSeen)
+        {
+            sideSeen = ss;
+            uint8_t pi = (state.settings.aprs_popup < APRS_POP_N) ? state.settings.aprs_popup : 0;
+            if((state.vfo_dec_on || state.vfo_dec_bg) && (aprsPopTimes[pi] != 0) &&
+               ((state.ui_screen == MAIN_VFO) || (state.ui_screen == MAIN_MEM)))
+            {
+                ui_state.aprs_pop_until = now + 1000LL * aprsPopTimes[pi];
+                _ui_exitStandby(now);
+            }
+        }
+    }
+#endif
     uint32_t seq = declog_seq();
     if(seq == ui_state.aprs_seq) return;
     bool fresh = (seq > ui_state.aprs_seq);
@@ -1912,6 +2382,9 @@ void _ui_openMode(uint8_t kind, bool *sync_rtx)
     #ifdef PLATFORM_RD55
     btlink_dropModeRequest();       /* this choice wins over an older one of the app */
     #endif
+#ifdef PLATFORM_RM08
+    ui_vfoDecOff(sync_rtx);         /* the decoder kept on the VFO: the mode takes over */
+#endif
     const modeDef_t *m = _ui_modeDef(kind);
     modeFromMenu = (state.ui_screen == MENU_TOP);
 
@@ -1964,6 +2437,40 @@ void _ui_openMode(uint8_t kind, bool *sync_rtx)
     ui_state.menu_selected      = 0;
     state.ui_screen = (kind == DEC_SARSAT) ? MAIN_SARSAT : MAIN_DECODER;
 }
+
+#ifdef PLATFORM_RM08
+/* A decoder is given to VFO A or B (Display -> VfoDec): that VFO goes on the
+ * frequency of the mode, as when the mode is opened (user, 19/12/2026) */
+void ui_vfoDecTune(uint8_t vd, bool *sync_rtx)
+{
+    if((vd < 1) || (vd > VFODEC_MAX)) return;
+    uint8_t kind = vfoDecKinds[vdIdx(vd)];
+    freq_t  def  = _ui_modeDef(kind)->def;
+    /* POCSAG has no frequency of its own as a mode (it keeps the VFO): here
+     * 173.700 MHz (user, 19/12/2026) */
+    if(kind == DEC_POCSAG) def = 173700000;
+    if((def == 0) || !_ui_freq_check_limits(def)) return;
+    uint8_t sel = (uint8_t) (state.settings.vfo_sel & 1u);
+    if(vdVfo(vd) == sel)
+    {
+        if(ui_state.last_main_state == MAIN_MEM)
+        {
+            state.channel = state.vfo_channel;
+            ui_state.last_main_state = MAIN_VFO;
+        }
+        state.channel.rx_frequency = def;
+        state.channel.tx_frequency = def;
+    }
+    else
+    {
+        /* the other VFO: off its memory channel, on the frequency */
+        state.vfo_other.mr = 0;
+        state.vfo_other.ch.rx_frequency = def;
+        state.vfo_other.ch.tx_frequency = def;
+    }
+    *sync_rtx = true;
+}
+#endif
 
 void _ui_closeMode(bool *sync_rtx)
 {
@@ -2070,7 +2577,7 @@ const char *const keyFnNames[KF_COUNT] =
 {
     "OFF", "MODES", "MACRO", "MON", "POWER", "W/N", "LOCK",
     "SPEC", "VFO/MR", "APRS", "SARSAT", "SCREEN", "-", "VOICE",
-    "A/B", "BEACON", "1750"
+    "A/B", "BEACON", "1750", "SCAN"
 };
 
 /* defaults (stored 0): F1 modes / lock, MONI OpenRTX macro menu as before,
@@ -2159,6 +2666,14 @@ static void _ui_keyFnRun(uint8_t fn, bool *sync_rtx)
             state.settings.afspec_off = state.settings.afspec_off ? 0 : 1;
             *sync_rtx = true;
             break;
+#ifdef PLATFORM_RM08
+        case KF_SCAN:
+            /* the scan of the marked memory channels, on the VFO in use */
+            if(scOn) ui_scanStop();
+            else if((state.ui_screen == MAIN_VFO) || (state.ui_screen == MAIN_MEM))
+                (void) ui_scanStart((state.settings.vfo_sel <= 2) ? state.settings.vfo_sel : 0);
+            break;
+#endif
         case KF_VFOMR:
             if(state.ui_screen == MAIN_VFO)
             {
@@ -2526,6 +3041,17 @@ void ui_updateFSM(bool *sync_rtx)
                     v6_vfoSwap(sync_rtx);
                 redraw_needed = true;
             }
+            /* scan asked by the app */
+            bool    rqScanOn;
+            uint8_t rqScanVfo;
+            if(btlink_takeScanRequest(&rqScanOn, &rqScanVfo))
+            {
+                if(!rqScanOn) ui_scanStop();
+                else (void) ui_scanStart((rqScanVfo > 1)
+                                         ? ((state.settings.vfo_sel <= 2) ? state.settings.vfo_sel : 0)
+                                         : rqScanVfo);
+                redraw_needed = true;
+            }
         }
         #endif
     }
@@ -2570,6 +3096,61 @@ void ui_updateFSM(bool *sync_rtx)
     }
 #ifdef PLATFORM_RM08
     if(mrRestored) aprsVfoLock(sync_rtx);
+    if(mrRestored) vfoDecSync(sync_rtx);
+    if(mrRestored) scanTick(sync_rtx);
+    {
+        /* a frame of the decoder kept on the VFO in use (APRS excepted): a
+         * beep, when asked (Audio -> DecBip; user, 20/12/2026) */
+        static uint32_t bipSeq  = 0;
+        static bool     bipWas  = false;
+        uint32_t sq = declog_seq() + sarsat_getSeq();
+        bool     on = ((state.vfo_dec_on && (state.channel.mode == OPMODE_DECODER)) ||
+                       state.vfo_dec_bg) && (state.decoder != DEC_APRS);
+        /* (more frames only: the count starts again from zero each time the
+         * decoder is started, after a transmission for one) */
+        bool fresh = on && bipWas && (sq > bipSeq);
+        if(fresh && (state.settings.dec_beep != 0))
+        {
+            /* the chime takes the receiver of the chip for a third of a
+             * second: a frame that comes every second (a sonde) is not
+             * announced each time, once in 30 s; a new one always is */
+            static declog_entry_t top;
+            static long long      bipT = -100000;
+            uint32_t tot = 0;
+            long long tn = getTick();
+            bool first = (state.decoder == DEC_SARSAT) || !declog_getTop(&top, &tot) ||
+                         (top.count <= 1);
+            if(first || ((tn - bipT) >= 30000))
+            {
+                bipT = tn;
+                vp_decChime();
+            }
+        }
+        /* and its sheet, when asked (Display -> DecPop): ten seconds, or
+         * until EXIT; a frame that comes while an older one is read leaves
+         * that one on the screen */
+        bool mainScr = (state.ui_screen == MAIN_VFO) || (state.ui_screen == MAIN_MEM);
+        if(fresh && mainScr && (state.settings.dec_pop != 0))
+        {
+            long long tn = getTick();
+            if((decPopUntil != 0) && (decPopAt > 0)) decPopAt++;
+            else { decPopAt = 0; decPopSkip = 0; }
+            decPopUntil = (state.settings.dec_pop >= 2) ? -1 : (tn + DECPOP_MS);
+            ui_state.aprs_pop_until = 0;
+            _ui_exitStandby(tn);
+            redraw_needed = true;
+        }
+        if(decPopUntil != 0)
+        {
+            if(!on || ((decPopUntil > 0) && (getTick() >= decPopUntil)))
+            {
+                decPopUntil   = 0;
+                redraw_needed = true;
+            }
+        }
+        bipSeq = sq;
+        bipWas = on;
+    }
 #endif
     _ui_syncMem(sync_rtx);
 
@@ -2624,6 +3205,37 @@ void ui_updateFSM(bool *sync_rtx)
         // unless is the MONI key for the MACRO functions
         if (_ui_exitStandby(now) && !(msg.keys & KEY_MONI))
             return;
+#ifdef PLATFORM_RM08
+        // sheet of a decoder frame: up / down or the knob through the list,
+        // EXIT closes it; held until EXIT, the other keys do nothing
+        if((decPopUntil != 0) &&
+           ((state.ui_screen == MAIN_VFO) || (state.ui_screen == MAIN_MEM)))
+        {
+            /* up / down: the lines of the frame; left / right or the knob:
+             * from frame to frame (user, 20/12/2026) */
+            if(msg.keys & KEY_DOWN)
+            {
+                decPopSkip++;               /* brought back at the last line */
+                if(decPopUntil > 0) decPopUntil = now + DECPOP_MS;
+            }
+            else if(msg.keys & KEY_UP)
+            {
+                if(decPopSkip > 0) decPopSkip--;
+                if(decPopUntil > 0) decPopUntil = now + DECPOP_MS;
+            }
+            else if(msg.keys & (KEY_RIGHT | KNOB_RIGHT | KEY_LEFT | KNOB_LEFT))
+            {
+                if(msg.keys & (KEY_RIGHT | KNOB_RIGHT)) decPopAt++;   /* older; brought back at the end */
+                else if(decPopAt > 0)                   decPopAt--;
+                decPopSkip = 0;
+                if(decPopUntil > 0) decPopUntil = now + DECPOP_MS;
+            }
+            else if((msg.keys & KEY_ESC) || ((msg.keys != 0) && (decPopUntil > 0)))
+                decPopUntil = 0;
+            redraw_needed = true;
+            return;
+        }
+#endif
         // APRS popup: a key closes it, MENU opens the APRS list
         if((ui_state.aprs_pop_until != 0) &&
            ((state.ui_screen == MAIN_VFO) || (state.ui_screen == MAIN_MEM)))
@@ -3589,6 +4201,22 @@ void ui_updateFSM(bool *sync_rtx)
                     if((pos < cps_rd55_channelCount()) && ui_chEditOpen((uint8_t) pos))
                         state.ui_screen = MENU_CHEDIT;
                 }
+#ifdef PLATFORM_RM08
+                else if((state.ui_screen == MENU_CHANNEL) && (msg.keys & KEY_0) && !msg.long_press)
+                {
+                    /* in or out of the scan list (marked "+" in the list) */
+                    uint16_t  pos = ui_chListPos(ui_state.menu_selected);
+                    channel_t ch;
+                    if((pos < cps_rd55_channelCount()) && (cps_readChannel(&ch, pos) == 0))
+                    {
+                        ch.scanList_index = ch.scanList_index ? 0 : 1;
+                        if(cps_writeChannel(ch, pos) == 0)
+                        {
+                            ui_scanStop();      /* the list changed: the scan is started again by hand */
+                        }
+                    }
+                }
+#endif
                 else if((state.ui_screen == MENU_CHANNEL) && (msg.keys & KEY_STAR) && !msg.long_press)
                 {
                     /* delete the channel under the cursor: the key twice */
@@ -4489,6 +5117,12 @@ void ui_updateFSM(bool *sync_rtx)
         // the APRS popup stays lit for its whole time, as on the v6
         if(ui_state.aprs_pop_until != 0)
             return;
+#ifdef PLATFORM_RM08
+        // and the sheet of a decoder frame for its ten seconds (held until
+        // EXIT, the screen goes dark as usual and the sheet stays)
+        if(decPopUntil > 0)
+            return;
+#endif
 
         if (_ui_checkStandby(now - last_event_tick))
         {

@@ -1015,7 +1015,13 @@ static void drawAprsPopup(ui_state_t *ui)
 
     declog_entry_t e;
     uint32_t total = 0;
-    if((declog_kind() != DEC_APRS) || !declog_getTop(&e, &total)) return;
+    if(declog_kind() == DEC_APRS)
+    {
+        if(!declog_getTop(&e, &total)) return;
+    }
+    /* decoded beside another decoder: the frame put aside (the icon of the
+     * RM-08 sheet is taken from this drawing) */
+    else if(!declog_sideTop(DEC_APRS, &e, &total)) return;
 
     const int16_t x = 2, y = 25, w = SCREEN_W - 4, h = 89;
 
@@ -1114,6 +1120,7 @@ static void drawAprsPopup(ui_state_t *ui)
 
 #ifdef PLATFORM_RM08
 #include "drivers/display/display_RM08.h"
+#include "rtx/sarsat_rx.h"
 
 /* RM-08: the content of the APRS pop-up, for the full screen sheet of the
  * display driver; false when no pop-up is due */
@@ -1125,7 +1132,12 @@ bool ui_rm08Pop(ui_state_t *ui, rm08Pop_t *o)
 
     declog_entry_t e;
     uint32_t total = 0;
-    if((declog_kind() != DEC_APRS) || !declog_getTop(&e, &total)) return false;
+    if(declog_kind() == DEC_APRS)
+    {
+        if(!declog_getTop(&e, &total)) return false;
+    }
+    /* decoded beside another decoder (kept on a VFO): the frame put aside */
+    else if(!declog_sideTop(DEC_APRS, &e, &total)) return false;
 
     memset(o, 0, sizeof(*o));
     char t[DECLOG_CHARS + 4];
@@ -1157,6 +1169,105 @@ bool ui_rm08Pop(ui_state_t *ui, rm08Pop_t *o)
     long long left = ui->aprs_pop_until - now;
     if(left > full) left = full;
     o->left = (uint8_t) ((16 * left + full - 1) / full);
+    return true;
+}
+
+/* RM-08: the sheet of a frame of the decoder kept on a VFO (Display ->
+ * DecPop), from the history: the frames of that decoder, newest first, *at
+ * the one shown (brought back in the list), *skip its lines scrolled away
+ * (a SARSAT report has more lines than the sheet: user, 20/12/2026), kept
+ * within the frame. False when there is none. */
+static declog_histItem_t dpIt;          /* 250 bytes: not on the stack */
+
+static bool dpFetch(uint8_t kind, uint8_t at)
+{
+    uint8_t n = declog_histCount();
+    for(uint8_t k = 0, j = 0; k < n; k++)
+        if(declog_histAt(k, &dpIt) && (dpIt.kind == kind))
+        {
+            if(j == at) return true;
+            j++;
+        }
+    return false;
+}
+
+/* the lines of the frame fetched, empty ones left out. The history keeps 8
+ * lines; the newest SARSAT beacon is read in the report of the decoder,
+ * which has them all (up to 14) */
+#define DP_MAX 15
+static const char *dpSrc[DP_MAX];
+static uint8_t     dpCol[DP_MAX];
+static uint8_t     dpN;
+
+static void dpLines(uint8_t kind, uint8_t at)
+{
+    dpN = 0;
+    if((kind == DEC_SARSAT) && (at == 0) && (dpIt.e.nlines > 0))
+    {
+        static sarsat_report_t rep;     /* ~450 bytes: not on the stack */
+        sarsat_getReport(&rep);
+        if((rep.nLines > 0) && (strncmp(dpIt.e.line[0], "ID ", 3) == 0) &&
+           (strcmp(dpIt.e.line[0] + 3, rep.hexId) == 0))
+        {
+            dpSrc[0] = dpIt.e.line[0];
+            dpCol[0] = dpIt.e.color[0] & 0x7F;
+            dpN = 1;
+            for(uint8_t i = 0; (i < rep.nLines) && (i < SARSAT_MAX_LINES) && (dpN < DP_MAX); i++)
+            {
+                const char *l = rep.lines[i];
+                if((l[0] == '\0') || (strncmp(l, "ID ", 3) == 0)) continue;
+                dpSrc[dpN] = l;
+                dpCol[dpN] = ((strncmp(l, "Lat", 3) == 0) || (strncmp(l, "Lon", 3) == 0) ||
+                              (strncmp(l, "Position", 8) == 0)) ? DL_POS : DL_TEXT;
+                dpN++;
+            }
+            return;
+        }
+    }
+    for(uint8_t i = 0; (i < dpIt.e.nlines) && (i < DECLOG_LINES) && (dpN < DP_MAX); i++)
+    {
+        if(dpIt.e.line[i][0] == '\0') continue;
+        dpSrc[dpN] = dpIt.e.line[i];
+        dpCol[dpN] = dpIt.e.color[i] & 0x7F;
+        dpN++;
+    }
+}
+
+bool ui_rm08DecPop(rm08Pop_t *o, uint8_t kind, const char *name, uint8_t *at, uint8_t *skip,
+                    uint8_t left)
+{
+    uint8_t n = declog_histCount(), m = 0;
+    for(uint8_t k = 0; k < n; k++)
+        if(declog_histAt(k, &dpIt) && (dpIt.kind == kind)) m++;
+    if(m == 0) return false;
+    if(*at >= m) { *at = (uint8_t) (m - 1); *skip = 0; }
+
+    uint8_t vis = RM08_POP_LINES, more = 0;
+    if(!dpFetch(kind, *at)) return false;
+    dpLines(kind, *at);
+    vis  = RM08_POP_LINES;          /* landscape: the compass sits beside the lines */
+    more = (dpN > vis) ? (uint8_t) (dpN - vis) : 0;
+    if(*skip > more) *skip = more;
+
+    memset(o, 0, sizeof(*o));
+    o->dec = 1;
+    snprintf(o->call, sizeof(o->call), "%s", name);
+    /* its place in the list; "+" while lines are left under the sheet */
+    snprintf(o->kind, sizeof(o->kind), "%u/%u%s", (unsigned) (*at + 1), (unsigned) m,
+             (*skip < more) ? "  +" : "");
+    o->count  = dpIt.e.count;
+    o->rssi   = dpIt.e.rssi;
+    o->hasGeo = dpIt.e.hasGeo;
+    o->brg    = dpIt.e.brg;
+    o->dist_m = dpIt.e.dist_m;
+    for(uint8_t i = *skip; (i < dpN) && (o->nlines < RM08_POP_LINES); i++)
+    {
+        color_t c = popColor(dpCol[i]);
+        snprintf(o->line[o->nlines], sizeof(o->line[0]), "%s", dpSrc[i]);
+        o->color[o->nlines] = (uint16_t) (((c.r >> 3) << 11) | ((c.g >> 2) << 5) | (c.b >> 3));
+        o->nlines++;
+    }
+    o->left = left;
     return true;
 }
 #endif

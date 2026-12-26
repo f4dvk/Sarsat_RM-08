@@ -91,6 +91,21 @@ static bool voicePromptActive = false;
 
 static beepData_t beepSeriesBuffer[BEEP_SEQ_BUF_SIZE];
 static uint16_t currentBeepDuration = 0;
+
+/* RM-08: the speaker only gets the audio of the radio chips, the MCU has no
+ * path to it and platform_beepStart() is empty -- the beep of Audio ->
+ * DecBip never sounded (user, 20/12/2026). The chime of a decoded frame is
+ * made by the tone generator of the chip (radio_rm08Beep); the other beeps
+ * stay as they were. */
+#ifdef PLATFORM_RM08
+static bool chime = false;
+extern void radio_rm08Beep(uint16_t hz);
+static void bStart(uint16_t f) { if(chime) radio_rm08Beep(f); else platform_beepStart(f); }
+static void bStop(void)        { if(chime) radio_rm08Beep(0); else platform_beepStop(); }
+#else
+#define bStart platform_beepStart
+#define bStop  platform_beepStop
+#endif
 static uint8_t beepSeriesIndex = 0;
 static bool delayBeepUntilTick = false;
 
@@ -283,12 +298,15 @@ static inline void disableSpkOutput()
 static void beep_flush()
 {
     if (currentBeepDuration > 0)
-        platform_beepStop();
+        bStop();
 
     memset(beepSeriesBuffer, 0, sizeof(beepSeriesBuffer));
     currentBeepDuration = 0;
     beepSeriesIndex = 0;
     disableSpkOutput();
+#ifdef PLATFORM_RM08
+    chime = false;
+#endif
 }
 
 /**
@@ -299,13 +317,13 @@ static bool beep_tick()
 {
     if (currentBeepDuration > 0) {
         if (delayBeepUntilTick) {
-            platform_beepStart(beepSeriesBuffer[beepSeriesIndex].freq);
+            bStart(beepSeriesBuffer[beepSeriesIndex].freq);
             delayBeepUntilTick = false;
         }
 
         currentBeepDuration--;
         if (currentBeepDuration == 0) {
-            platform_beepStop();
+            bStop();
 
             // see if there are any more in the series to play.
             if ((beepSeriesBuffer[beepSeriesIndex + 1].freq != 0)
@@ -313,7 +331,7 @@ static bool beep_tick()
                 beepSeriesIndex++;
                 currentBeepDuration =
                     beepSeriesBuffer[beepSeriesIndex].duration;
-                platform_beepStart(beepSeriesBuffer[beepSeriesIndex].freq);
+                bStart(beepSeriesBuffer[beepSeriesIndex].freq);
             } else {
                 // Clear all variables for beep management
                 beep_flush();
@@ -619,8 +637,26 @@ void vp_beep(uint16_t freq, uint16_t duration)
     beepSeriesBuffer[1].duration = 0;
     currentBeepDuration = duration;
     beepSeriesIndex = 0;
-    platform_beepStart(freq);
+    bStart(freq);
     enableSpkOutput();
+}
+
+/* The chime of a frame decoded on a VFO, whatever the Voice setting (its
+ * own setting: Audio -> DecBip): three rising notes, E6 G6 C7 */
+void vp_decChime(void)
+{
+#ifdef PLATFORM_RM08
+    if (currentBeepDuration != 0)
+        return;
+    memset(beepSeriesBuffer, 0, sizeof(beepSeriesBuffer));
+    beepSeriesBuffer[0].freq = 1319; beepSeriesBuffer[0].duration = 3;
+    beepSeriesBuffer[1].freq = 1568; beepSeriesBuffer[1].duration = 3;
+    beepSeriesBuffer[2].freq = 2093; beepSeriesBuffer[2].duration = 5;
+    currentBeepDuration = beepSeriesBuffer[0].duration;
+    beepSeriesIndex = 0;
+    chime = true;
+    bStart(beepSeriesBuffer[0].freq);
+#endif
 }
 
 void vp_beepSeries(const uint16_t *beepSeries)

@@ -11,7 +11,10 @@
  * decimated block. The SARSAT decoder at 12 kHz takes 25400.
  */
 #ifdef PLATFORM_RM08
-#define DEC_ARENA_BYTES 53248       /* the SSTV picture in RGB565: 20480 more */
+/* 53248 for the SSTV picture in RGB565 (20480 more); 4096 more for SARSAT
+ * kept on a VFO with the APRS decoder beside it: 48064 + 7584 (measured on
+ * the radio 19/12/2026: the APRS decoder was refused) */
+#define DEC_ARENA_BYTES 57344
 #else
 #define DEC_ARENA_BYTES 32256
 #endif

@@ -149,7 +149,8 @@ enum btlinkType   { BTL_HELLO = 1, BTL_BEGIN, BTL_DATA, BTL_END, BTL_ABORT,
                     BTL_SHOTINFO = 0x26,
                     BTL_PTT = 0x27,
                     BTL_SHOTREAD = 0x28,
-                    BTL_AUDIO = 0x29 };     /* RM-08, radio -> app: received audio, pred(2) index(1) + 160 bytes IMA ADPCM 8 kHz */     /* RM-08 bench: command[..] -> state(5) and the last lines of the module */
+                    BTL_AUDIO = 0x29,
+                    BTL_SCAN = 0x2D };      /* scan of the marked channels: on(1) vfo(1) */     /* RM-08, radio -> app: received audio, pred(2) index(1) + 160 bytes IMA ADPCM 8 kHz */     /* RM-08 bench: command[..] -> state(5) and the last lines of the module */
 
 /*
  * RM-08, 27 PTT  on(1) [audio(1)] -> status(1) audio(1: 1 = audio routed to the module)
@@ -168,7 +169,8 @@ void btlink_audio(const uint8_t *blk, uint8_t len);
  * Memory channels (the list of the radio: positions 0..count-1, and 199, the
  * APRS channel, always there). A channel on the link, 34 bytes:
  *   rx(4 Hz) tx(4 Hz) power(4 mW: 1000 low, 2500 medium, 5000 high)
- *   flags(1: b0 25 kHz (0 = 12.5), b2 receive only, b3 DISC, b4 AM)
+ *   flags(1: b0 25 kHz (0 = 12.5), b2 receive only, b3 DISC, b4 AM,
+ *          b5 in the scan list)
  *   mode(1: enum opmode, 1 = FM)
  *   rxTone(1: b7 on, b6-0 index in the CTCSS table) txTone(1, the same)
  *   rxDcs(1) txDcs(1: 0 off, 1..104 code N, 105..208 code I)   name[16]
@@ -250,6 +252,12 @@ void btlink_dropModeRequest(void);
 /* VFO asked by the app (BTL_VFOSEL), consumed by the UI thread; false when
  * nothing is asked. */
 bool btlink_takeVfoRequest(uint8_t *vfo);
+
+/* BTL_SCAN (0x2D), RM-08: on(1: 0 stop, 1 start) vfo(1: 0..2, FF = the one
+ * in use) -> status(1). The scan of the memory channels marked for it (bit
+ * 5 of the flags of a channel on the link), on that VFO; a VFO that scans
+ * has bit 4 in its PANEL flags. vfo of the request: 3 = the one in use. */
+bool btlink_takeScanRequest(bool *on, uint8_t *vfo);
 
 /* Channel change asked by the app (BTL_CHWRITE / BTL_CHDEL), consumed by the
  * UI thread: op 1 = write (pos 0xFFFF = add), 2 = delete; wire = the channel

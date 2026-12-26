@@ -1079,6 +1079,8 @@ static void menuChannelNative(uint8_t sel)
         menuFreqText(t, sizeof(t), ch.rx_frequency);
         sniprintf(d->tag[i], sizeof(d->tag[i]), "%02u", (unsigned) (first + i + 1));
         sniprintf(d->row[i], sizeof(d->row[i]), "%.15s\t%s", ch.name, t);
+        /* a channel of the scan list: its number in amber */
+        d->tagColor[i] = ch.scanList_index ? 0xFDA0 : 0;
         if(first + i == sel) d->selRow = i;
         d->nrows = (uint8_t) (i + 1);
     }
@@ -1089,7 +1091,7 @@ static void menuChannelNative(uint8_t sel)
         sniprintf(d->hintL, sizeof(d->hintL), "SUPPRIMER ?  encore * = oui");
     }
     else if(sel + 1 < count)
-        sniprintf(d->hintL, sizeof(d->hintL), "MENU aller  # editer  * suppr");
+        sniprintf(d->hintL, sizeof(d->hintL), "MENU aller #editer *suppr 0 scan");
     else
         sniprintf(d->hintL, sizeof(d->hintL), "MENU aller");
     sniprintf(d->hintR, sizeof(d->hintR), "%u/%u", (unsigned) (sel + 1), (unsigned) count);
@@ -1104,10 +1106,10 @@ static void menuChannelNative(uint8_t sel)
  * (user, 2026-12-13: a table, not the Channels menu). A copy is edited: the
  * radio stays where it is, nothing is stored before "Enregistrer".
  * --------------------------------------------------------------------- */
-enum { CE_NAME, CE_FREQ, CE_SHIFT, CE_TXTONE, CE_RXTONE, CE_POWER, CE_WIDTH, CE_MODE, CE_LOC, CE_SAVE, CE_ROWS };
+enum { CE_NAME, CE_FREQ, CE_SHIFT, CE_TXTONE, CE_RXTONE, CE_POWER, CE_MODE, CE_LOC, CE_SCAN, CE_SAVE, CE_ROWS };
 
 static const char *const ceLabel[CE_ROWS] =
-    { "Nom", "RX", "Decal", "Ton TX", "Ton RX", "Puiss", "Larg", "Mode", "Locator", "MENU" };
+    { "Nom", "RX", "Decal", "Ton TX", "Ton RX", "Puiss", "Mode", "Locator", "Scan", "MENU" };
 static const int32_t ceShift[9] =
     { 0, -600000, 600000, -1600000, 1600000, -7600000, 7600000, -9400000, 9400000 };
 static const uint32_t cePower[3] = { 1000, 2500, 5000 };
@@ -1224,8 +1226,10 @@ static void ceValue(uint8_t row, char *o, size_t n)
         case CE_POWER:
             sniprintf(o, n, "%s", (ceCh.power >= 4000) ? "haute" : ((ceCh.power >= 2000) ? "moyenne" : "basse"));
             break;
-        case CE_WIDTH: sniprintf(o, n, "%s", (ceCh.bandwidth == BW_12_5) ? "etroit 12.5" : "large 25"); break;
-        case CE_MODE:  sniprintf(o, n, "%s", ceCh.am ? "AM (RX)" : (ceCh.discri ? "DISC" : "FM")); break;
+        /* modulation and width on one line (the line of the width went to the scan list) */
+        case CE_MODE:  sniprintf(o, n, "%s %s", ceCh.am ? "AM (RX)" : (ceCh.discri ? "DISC" : "FM"),
+                                 (ceCh.bandwidth == BW_12_5) ? "etroit 12.5" : "large 25"); break;
+        case CE_SCAN:  sniprintf(o, n, "%s", ceCh.scanList_index ? "oui, dans la liste" : "non"); break;
         case CE_LOC:
         {
             char     loc[7];
@@ -1291,17 +1295,19 @@ static void ceStep(int dir)
             ceCh.power = cePower[(v + dir + 3) % 3];
             break;
         }
-        case CE_WIDTH:
-            ceCh.bandwidth = (ceCh.bandwidth == BW_12_5) ? BW_25 : BW_12_5;
-            break;
         case CE_MODE:
         {
-            int v = ceCh.am ? 2 : (ceCh.discri ? 1 : 0);
-            v = (v + dir + 3) % 3;
-            ceCh.discri = (v == 1) ? 1 : 0;
-            ceCh.am     = (v == 2) ? 1 : 0;
+            /* FM, DISC, AM, each wide then narrow */
+            int v = (ceCh.am ? 4 : (ceCh.discri ? 2 : 0)) + ((ceCh.bandwidth == BW_12_5) ? 1 : 0);
+            v = (v + dir + 6) % 6;
+            ceCh.discri    = ((v / 2) == 1) ? 1 : 0;
+            ceCh.am        = ((v / 2) == 2) ? 1 : 0;
+            ceCh.bandwidth = (v & 1) ? BW_12_5 : BW_25;
             break;
         }
+        case CE_SCAN:
+            ceCh.scanList_index = ceCh.scanList_index ? 0 : 1;
+            break;
         default: break;
     }
 }

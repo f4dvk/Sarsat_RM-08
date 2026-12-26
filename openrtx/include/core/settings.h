@@ -97,12 +97,17 @@ typedef struct
     uint8_t  aprs_fm_off;         // 0: APRS decoded while listening on 144-148 MHz (v6), 1: off
     uint8_t  aprs_popup;          // APRS popup time, index in v6 aprsPopTimes[] (0 = 10 s)
     uint8_t  aprs_bl;             // 0: screen lit by a decoded APRS frame only (v6 "Light on frame"), 1: by the squelch
-    uint8_t  afspec_off;          // 0: audio spectrum on the VFO screen, 1: S-meter bar
+    uint8_t  afspec_off : 1,      // 0: audio spectrum on the VFO screen, 1: S-meter bar
+             dec_pop    : 2,      // RM-08: sheet of a frame of the decoder kept on a VFO, APRS excepted: 0 off, 1 ten seconds, 2 until EXIT (Display -> DecPop); bits free until 20/12/2026, read 0
+             _rsv_af    : 5;
     uint8_t  aprs_beacon;         // APRS TX: beacon period, index in aprsBeaconMin[] (0 = off), was spare
     uint8_t  aprs_lvl;            // APRS TX: audio level 1..15, 0 = default (APRS_LVL_DEF), was spare
     int8_t   tone_trim;           // Key function 1750: tone frequency - 1750 Hz (Service -> Tone), was spare
 #ifdef PLATFORM_RM08
-    uint8_t  aprs_vfo;            // RM-08: VFO kept on APRS by the second receiver, 0 none, 1..3 = A, B, C
+    uint8_t  aprs_vfo : 2,        // RM-08: VFO kept on APRS by the second receiver, 0 none, 1 = A, 2 = B, 3 = Ghost
+             _rsv08a  : 1,
+             vfo_dec  : 4,        // RM-08: a decoder kept on VFO A (1..6, 13) or B (7..12, 14), 0 none (Display -> VfoDec)
+             dec_beep : 1;        // RM-08: a beep on a frame of the decoder kept on a VFO, APRS excepted (Audio -> DecBip)
 #endif
 }
 __attribute__((packed)) settings_t;

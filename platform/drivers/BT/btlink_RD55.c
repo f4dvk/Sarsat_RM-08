@@ -190,6 +190,7 @@ static uint8_t pollSt = 0xFF, pollSeq = 0, pollTries = 0;
  * The app updates a station by callsign, so a duplicate is idempotent. */
 static aprsmsg_stn_t stnHold;
 static uint8_t       stnHoldLeft = 0;
+static volatile uint8_t  scanReq     = 0xFF;     /* scan asked (BTL_SCAN): b7 on, b0-1 VFO, 3 = in use */
 
 /* Decoder mirror cursor (declog cross-mode history, declog_bleTake) */
 static uint32_t decStamp = 0;
@@ -262,7 +263,8 @@ static void chanToWire(const channel_t *c, uint8_t *w)
     wr32(w + 4, c->tx_frequency);
     wr32(w + 8, c->power);
     w[12] = (uint8_t) (((c->bandwidth == BW_25) ? 1 : 0) | (c->rx_only ? 4 : 0) |
-                       (c->discri ? 8 : 0) | (c->am ? 16 : 0));
+                       (c->discri ? 8 : 0) | (c->am ? 16 : 0) |
+                       (c->scanList_index ? 32 : 0));       /* in the scan list */
     w[13] = c->mode;
     w[14] = (uint8_t) ((c->fm.rxToneEn ? 0x80 : 0) | c->fm.rxTone);
     w[15] = (uint8_t) ((c->fm.txToneEn ? 0x80 : 0) | c->fm.txTone);
@@ -282,6 +284,7 @@ void btlink_chanFromWire(const uint8_t *w, void *channel)
     c->rx_only      = (w[12] & 4) ? 1 : 0;
     c->discri       = (w[12] & 8) ? 1 : 0;
     c->am           = (w[12] & 16) ? 1 : 0;
+    c->scanList_index = (w[12] & 32) ? 1 : 0;
     c->mode         = (w[13] == OPMODE_FM) ? OPMODE_FM : c->mode;
     c->fm.rxToneEn  = (w[14] & 0x80) ? 1 : 0;
     c->fm.rxTone    = (uint8_t) (((w[14] & 0x7F) < CTCSS_FREQ_NUM) ? (w[14] & 0x7F) : 0);
@@ -786,10 +789,19 @@ static void handle(uint8_t type, uint8_t seq, const uint8_t *p, uint8_t len)
                 wr32(o + k, v->rxHz); k += 4;
                 wr32(o + k, (uint32_t) v->txOffHz); k += 4;
                 o[k++] = v->mode;
-                o[k++] = (uint8_t) ((v->mr ? 1 : 0) | (v->wide ? 2 : 0) | (v->aprs ? 4 : 0));
+                o[k++] = (uint8_t) ((v->mr ? 1 : 0) | (v->wide ? 2 : 0) | (v->aprs ? 4 : 0) |
+                                    (v->scan ? 16 : 0));
                 o[k++] = (uint8_t) v->chan; o[k++] = (uint8_t) (v->chan >> 8);
                 o[k++] = (uint8_t) v->pwr;
                 memcpy(o + k, v->name, 12); k += 12;
+            }
+            /* the scan: the VFO (FF none), the channel it is on, of how many */
+            {
+                uint8_t sv = 0xFF;
+                for(uint8_t i = 0; i < 2; i++) if(pn.vfo[i].scan) sv = i;
+                o[k++] = sv;
+                o[k++] = (sv < 2) ? pn.vfo[sv].scanAt : 0;
+                o[k++] = (sv < 2) ? pn.vfo[sv].scanN : 0;
             }
             reply(type, seq, o, k);
             break;
@@ -871,6 +883,12 @@ static void handle(uint8_t type, uint8_t seq, const uint8_t *p, uint8_t len)
                 r[0] = BTL_OK;
             }
             else r[0] = BTL_BADREQ;
+            reply(type, seq, r, 1);
+            break;
+
+        case BTL_SCAN:
+            if((len < 2) || (p[0] > 1) || ((p[1] > 1) && (p[1] != 0xFF))) r[0] = BTL_BADREQ;
+            else { scanReq = (uint8_t) ((p[0] ? 0x80 : 0) | ((p[1] > 1) ? 3 : p[1])); r[0] = BTL_OK; }
             reply(type, seq, r, 1);
             break;
 
@@ -966,6 +984,16 @@ void btlink_pushAprs(void)
     uint32_t now = (uint32_t) getTick();
     if(active && (photoMs != 0) && ((uint32_t) (now - photoMs) > 3000u))
         active = false;
+}
+
+bool btlink_takeScanRequest(bool *on, uint8_t *vfo)
+{
+    uint8_t v = scanReq;
+    if(v == 0xFF) return false;
+    scanReq = 0xFF;
+    *on  = (v & 0x80) != 0;
+    *vfo = (uint8_t) (v & 3);
+    return true;
 }
 
 void btlink_rx(const uint8_t *data, size_t len, uint32_t nowMs)

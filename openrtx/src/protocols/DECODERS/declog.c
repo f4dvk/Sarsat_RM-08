@@ -285,6 +285,51 @@ void declog_get(declog_t *out)
     pthread_mutex_unlock(&mtx);
 }
 
+#ifdef PLATFORM_RM08
+static declog_entry_t side_;
+static uint8_t        sideKind_ = 0xFF;
+static uint32_t       sideSeq_  = 0;
+
+void declog_pushSide(uint8_t kind, const declog_entry_t *e)
+{
+    int16_t lvl = declog_rssiNow();
+    pthread_mutex_lock(&mtx);
+    side_       = *e;
+    side_.seq   = ++sideSeq_;
+    side_.tick  = (uint32_t) getTick();
+    side_.utc   = declog_utcNow();
+    side_.count = 1;
+    side_.rssi  = lvl;
+    if(e->key != 0)
+        for(int i = 0; i < histN_; i++)
+            if((hist_[i].kind == kind) && (hist_[i].e.key == e->key))
+            {
+                side_.count = (uint16_t) (hist_[i].e.count + 1);
+                break;
+            }
+    sideKind_ = kind;
+    histPush(kind, &side_);
+    pthread_mutex_unlock(&mtx);
+}
+
+uint32_t declog_sideSeq(void) { return sideSeq_; }
+
+bool declog_sideTop(uint8_t kind, declog_entry_t *out, uint32_t *total)
+{
+    pthread_mutex_lock(&mtx);
+    bool ok = (sideSeq_ != 0) && (sideKind_ == kind);
+    if(ok) *out = side_;
+    if(total != NULL) *total = sideSeq_;
+    pthread_mutex_unlock(&mtx);
+    return ok;
+}
+#else
+void declog_pushSide(uint8_t kind, const declog_entry_t *e) { (void) kind; declog_push(e); }
+uint32_t declog_sideSeq(void) { return 0; }
+bool declog_sideTop(uint8_t kind, declog_entry_t *out, uint32_t *total)
+{ (void) kind; (void) out; (void) total; return false; }
+#endif
+
 bool declog_getTop(declog_entry_t *out, uint32_t *total)
 {
     pthread_mutex_lock(&mtx);

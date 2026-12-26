@@ -26,8 +26,13 @@ typedef struct
     uint8_t  aprs;          /* 1: the VFO chosen for APRS (second receiver) */
     char     pwr;           /* power: 'L', 'M', 'H'                       */
     char     name[12];      /* channel name, "" in VFO                    */
+    uint8_t  sweep;         /* the scan probes and the channel shown does
+                             * not move: "scan en cours" in place of its
+                             * name (user, 20/12/2026)                    */
     char     input[8];      /* frequency being typed ("433.9--"), else "" */
     uint8_t  heard;         /* the watch plays it (not the VFO in use)    */
+    uint8_t  scan;          /* it scans the memory channels marked for it */
+    uint8_t  scanAt, scanN; /* ...the channel it is on, from 1, of how many */
 }
 rm08Vfo_t;
 
@@ -62,6 +67,16 @@ typedef struct
     rm08Vfo_t vfo[3];      /* A, B, C                                    */
     uint16_t   toneHz;      /* the 1750 key: its tone on air, Hz; 0 none
                              * (a plate in the block of the VFO in use)   */
+    /* a decoder kept on the VFO in use (Display -> VfoDec): its name in
+     * place of the mode, the last frame under the meter */
+    char       decName[8];  /* "" none                                    */
+    uint8_t    decN;        /* lines below, 0: nothing decoded yet        */
+    uint16_t   decCount;    /* frames decoded                             */
+    uint8_t    decCol[4];   /* colour hints (declog.h DL_*)               */
+    char       decLine[4][26];
+    /* ... or kept on the VFO that is NOT in use: only its name there */
+    int8_t     decBgRow;    /* -1 none                                    */
+    char       decBg[8];
 }
 rm08Panel_t;
 
@@ -127,6 +142,8 @@ typedef struct
     char     line[RM08_POP_LINES][26];
     uint16_t color[RM08_POP_LINES];    /* RGB565                         */
     uint8_t  left;          /* time left, 0..16                           */
+    uint8_t  dec;           /* a frame of a decoder, not a station: no
+                             * symbol, its name and its place in the list */
 }
 rm08Pop_t;
 

@@ -114,6 +114,12 @@ bool     declog_active(void);
 uint8_t  declog_bleTake(uint32_t *lastStamp, uint8_t *buf, uint8_t max);
 /* Newest entry and the number of frames pushed, false when empty */
 bool     declog_getTop(declog_entry_t *out, uint32_t *total);
+/* A frame of a decoder that runs beside the one the live log belongs to
+ * (RM-08: APRS beside the decoder kept on a VFO): kept apart, the last one
+ * only, and put in the cross-mode history. */
+void     declog_pushSide(uint8_t kind, const declog_entry_t *e);
+uint32_t declog_sideSeq(void);
+bool     declog_sideTop(uint8_t kind, declog_entry_t *out, uint32_t *total);
 
 /* Cross-mode history, newest first. Read one item at a time (no full-snapshot
  * buffer: the history screen copies only the entries it draws, keeping RAM

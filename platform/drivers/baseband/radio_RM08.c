@@ -83,6 +83,13 @@ static bool               chipOk[2]   = { false, false };
 static uint8_t            cur         = CHIP_A;     /* chip in use */
 static int8_t             pathOn      = -1;         /* 0 VHF, 1 UHF, 2 HF, -1 none */
 static enum opmode        opMode      = OPMODE_FM;
+/* A decoder kept on the VFO in use (Display -> VfoDec) and the main chip
+ * looking at another VFO: that one is received as in FM -- speech filters,
+ * FM demodulator even when the decoder is in AM (ACARS), its own CTCSS. The
+ * profile is some twenty register writes, about 2 ms, at the start of the
+ * look and again on the way back (user, 19/12/2026). */
+static bool               lookFm      = false;
+static enum opmode rxMode(void) { return lookFm ? OPMODE_FM : opMode; }
 static uint16_t           gainIdle    = 0x03BE;
 static uint16_t           fmReg3D     = 0;
 static uint16_t           fmReg73     = 0;
@@ -305,9 +312,11 @@ static int8_t  pathFor(freq_t f)
  * another VFO was in use). The bandwidth and the mode of a Y are still
  * those of X, and the APRS frequency stays on carrier squelch.
  */
+static long long scHitT = 0;         /* the scan confirmed a carrier */
 #define W_VFO      1
 #define W_APRS     2
 #define W_SLOT     100          /* a look, ms                           */
+#define W_SARGAP   3000         /* SARSAT on the VFO in use: on it between two looks */
 #define W_SETTLE   60           /* from the tuning to the first reading */
 #define W_HOLD     1000         /* a VFO after the end of its signal    */
 #define W_AHOLD    300          /* P after the end of its carrier       */
@@ -325,6 +334,10 @@ static uint32_t          wSeq     = 0;             /* applied               */
 static wMem_t            wMain[2], wOth[2];        /* besides X: main chip, other chip */
 static uint8_t           wMainN = 0, wOthN = 0;
 static int8_t            mAt = -1;                 /* main chip: -1 on X, else a member */
+/* the last VFO member looked at and found quiet, with a count: the scan of
+ * the memory channels on a VFO that is not in use (ui.c) moves on with it */
+static volatile freq_t   lkHz  = 0;
+static volatile uint32_t lkSeq = 0;
 static bool              mHold = false;            /* ...held by its signal */
 static uint8_t           mNext = 0;
 static long long         mT = 0, mQ = -100000;     /* arrived, last busy    */
@@ -337,6 +350,10 @@ static int8_t            src = 0;                  /* heard: 0 X, 1 a member of 
                                                     * main chip, 2 the other chip,
                                                     * -1 nothing for the speaker */
 static bool            secOn   = false; /* the other chip is receiving        */
+/* the scan of the memory channels (scanStep): the main chip is away from the
+ * VFO in use, on a channel whose carrier is being confirmed */
+static bool            scAway  = false;
+static uint32_t        wEpoch  = 0;     /* bumps when the watch is set again  */
 static freq_t          secHz   = 0;     /* its frequency                      */
 static bool            afOpen  = false; /* speaker on: squelch of OpMode_FM open */
 /* The SI4732 is heard (si4732_RM08.c): its audio reaches the speaker through
@@ -446,12 +463,48 @@ bool radio_rm08Watch(freq_t aprs, freq_t y1, freq_t y2, freq_t mainHz,
     return wOk(aprs) && wOk(mainHz) && (aprs != mainHz);
 }
 
+/* What the MCU input carries now, for a decoder kept on the VFO in use:
+ * 0 the VFO in use, 1 the APRS frequency, 2 another VFO or nothing */
+uint8_t radio_rm08AudioSrc(void)
+{
+    if(afOpen) return (src == 0) ? 0 : 2;
+    int8_t ma = mAt, oa = oAt;
+    if((ma >= 0) && (wMain[ma].role == W_APRS)) return 1;
+    /* (before the look of the main chip: the input carries the frame of
+     * the other chip then, see applyAf) */
+    if((oa >= 0) && (wOth[oa].role == W_APRS) && oHold) return 1;
+    if(ma >= 0) return 2;
+    return 0;
+}
+
 /* the APRS frequency is watched (on either chip) */
 bool radio_rm08SecondRxOn(void)
 {
     for(uint8_t i = 0; i < wMainN; i++) if(wMain[i].role == W_APRS) return true;
     for(uint8_t i = 0; i < wOthN; i++)  if(wOth[i].role == W_APRS)  return true;
     return false;
+}
+
+/* the scan (ui.c): the count of quiet looks and the frequency of the last */
+uint32_t radio_rm08Looked(freq_t *hz)
+{
+    *hz = lkHz;
+    return lkSeq;
+}
+
+/* a watched VFO a chip holds by its carrier (0: none) */
+freq_t radio_rm08Held(void)
+{
+    int8_t ma = mAt, oa = oAt;
+    if((ma >= 0) && mHold && (wMain[ma].role == W_VFO)) return wMain[ma].hz;
+    if((oa >= 0) && oHold && (wOth[oa].role == W_VFO))  return wOth[oa].hz;
+    return 0;
+}
+
+/* the chip of the VFO in use also looks at other frequencies */
+bool radio_rm08MainShared(void)
+{
+    return wMainN > 0;
 }
 
 /* a watch runs: more than the VFO in use is received */
@@ -527,6 +580,7 @@ static int wThr(void)
 /* what the speaker would play now: see src */
 static int8_t pickSrc(void)
 {
+    if(scAway) return -1;
     if(mAt >= 0) return (mHold && (wMain[mAt].role == W_VFO)) ? 1 : -1;
     bool oVoice = (oAt >= 0) && oHold && (wOth[oAt].role == W_VFO);
     if(oVoice && !(afOpen && (src == 0))) return 2;
@@ -546,7 +600,10 @@ static void applyAf(void)
     if(afOpen && ((sh == 0) || (sh == 1))) m = afSelect();
     else if(afOpen && (sh == 2))           o = 0x6142;
     else if((mAt >= 0) && (wMain[mAt].role == W_APRS)) m = afSelect();
-    else if((oAt >= 0) && (wOth[oAt].role == W_APRS))  o = 0x6142;
+    /* (a decoder kept on the VFO in use reads X: the other chip on P only
+     * while a frame is there) */
+    else if((oAt >= 0) && (wOth[oAt].role == W_APRS) &&
+            (oHold || !((opMode == OPMODE_DECODER) && (config->decVfo != 0)))) o = 0x6142;
     else if(mAt < 0) m = afSelect();
     writeReg(0x47, m);
     if(secOn) bkWrite(otherChip(), 0x47, o);
@@ -558,14 +615,20 @@ static void setFrequency(freq_t freq);
 static void mainTuneSub(freq_t hz, uint16_t tone, uint8_t dcs)
 {
     setFrequency(hz);
-    setSubAudio((opMode == OPMODE_FM) ? tone : 0, (opMode == OPMODE_FM) ? dcs : 0);
+    setSubAudio((rxMode() == OPMODE_FM) ? tone : 0, (rxMode() == OPMODE_FM) ? dcs : 0);
     writeReg(0x30, 0x0000);
     writeReg(0x30, 0xBFF1);
 }
 
 /* back on the VFO in use: its own CTCSS / DCS again */
+static void setBandwidth(void);
 static void mainTune(freq_t hz)
 {
+    if(lookFm)
+    {
+        lookFm = false;             /* the profile of the decoder again */
+        setBandwidth();
+    }
     mainTuneSub(hz, (config->rxToneEn != 0) ? (uint16_t) config->rxTone : 0, config->rxDcs);
 }
 
@@ -659,15 +722,42 @@ static void othOff(void)
 
 /* The members of the watch from what the UI asked, the main chip on X, the
  * other on its first member. After the main chip is set (cur, pathOn). */
+/* The watch under a decoder kept on a VFO (user, 20/12/2026: faster). The
+ * main chip no longer leaves the decoder for a look of W_SLOT at each turn:
+ * a probe, the level of the watched frequency read in a few ms (as the
+ * scan does), and the look only when that level stands out of its floor.
+ * And no probe at all while the level of X itself is above its own floor:
+ * a frame is coming in there (a 406 MHz beacon starts with 160 ms of plain
+ * carrier, a probe every DW_GAP sees it before its data). */
+#define DW_GAP    100           /* ms between two probes              */
+#define DW_XOVER  8             /* X: 4 dB over its floor = busy      */
+#define DW_NOFL   0xFFFFu
+static uint16_t  dwFloor[2] = { DW_NOFL, DW_NOFL }, dwFalse[2] = { 0, 0 };
+static uint16_t  dwXFloor = DW_NOFL, dwR = 0;
+static bool      dwCand = false;
+static long long dwT = 0, dwXLow = 0;
+static int8_t dwProbe(long long now);
+
 static void wReset(freq_t mainHz)
 {
     long long now = getTick();
+    wEpoch++;
+    dwFloor[0] = dwFloor[1] = DW_NOFL;
+    dwFalse[0] = dwFalse[1] = 0;
+    dwXFloor   = DW_NOFL;
+    dwCand     = false;
     /* the main chip was looking at a member: back on X first */
     if(mAt >= 0) mainTune(mainHz);
     wSeq   = wWantSeq;
     wMainN = 0;
     wOthN  = 0;
-    bool ok = (opMode == OPMODE_FM) && !hfHold && wOk(mainHz) && !amRx();
+    /* also with a decoder kept on the VFO in use (Display -> VfoDec). That
+     * decoder in AM (ACARS): the VFOs are watched all the same, the other
+     * chip is set up in FM and the main one takes the FM profile for each
+     * look (lookFm) */
+    bool vdec   = (opMode == OPMODE_DECODER) && (config->decVfo != 0);
+    bool amMain = amRx();
+    bool ok = ((opMode == OPMODE_FM) || vdec) && !hfHold && wOk(mainHz) && (!amMain || vdec);
     for(uint8_t i = 0; ok && (i < 3); i++)
     {
         freq_t hz = wWant[i];
@@ -678,7 +768,7 @@ static void wReset(freq_t mainHz)
         if(dup) continue;
         wMem_t mb = { hz, (uint8_t) ((i == 0) ? W_APRS : W_VFO),
                       wWantTone[i], wWantDcs[i] };
-        if(chipFor(hz) == cur) { if(wMainN < 2) wMain[wMainN++] = mb; }
+        if(chipFor(hz) == cur) { if((!amMain || vdec) && (wMainN < 2)) wMain[wMainN++] = mb; }
         else                   { if(wOthN < 2)  wOth[wOthN++]   = mb; }
     }
     mAt   = -1;
@@ -729,12 +819,40 @@ static void mainStep(long long now)
         if(busy) { mQ = now; return; }
         if((now - mQ) < W_HOLD) return;             /* X heard a moment ago */
         if(wVoice(now)) return;                     /* a VFO heard on the other chip */
-        if((now - mT) < W_SLOT) return;
+        /* SARSAT kept on the VFO in use: a burst lasts 0.5 s every 50 s,
+         * the chip leaves it for a look every 3 s only (the other chip
+         * watches its own band without touching this one) */
+        /* a decoder kept on the VFO in use, an APRS frame on the other
+         * chip: no look meanwhile (its blocks were dropped, and the two
+         * outputs are summed) */
+        if((opMode == OPMODE_DECODER) && (config->decVfo != 0) && (oAt >= 0) && oHold &&
+           (wOth[oAt].role == W_APRS)) return;
+        bool sar = (opMode == OPMODE_DECODER) && (config->decVfo != 0) &&
+                   (config->decoder == DEC_SARSAT);
+        /* (the scan has just found a carrier: the VFO that scans is looked
+         * at without waiting, for two seconds) */
+        if(sar && (scHitT != 0) && ((now - scHitT) < 2000)) sar = false;
+        dwCand = false;
+        if((opMode == OPMODE_DECODER) && (config->decVfo != 0) && !amRx())
+        {
+            int8_t k = dwProbe(now);
+            if(k < 0) return;
+            mAt = k;
+        }
+        else
+        {
+        if((now - mT) < (sar ? W_SARGAP : W_SLOT)) return;
         mAt   = (int8_t) mNext;
         mNext = (uint8_t) ((mNext + 1u) % wMainN);
+        }
         mHold = false;
         mT    = now;
         applyAf();
+        if((opMode == OPMODE_DECODER) && (config->decVfo != 0))
+        {
+            lookFm = true;
+            setBandwidth();
+        }
         mainTuneSub(wMain[mAt].hz, wMain[mAt].tone, wMain[mAt].dcs);
         return;
     }
@@ -743,8 +861,16 @@ static void mainStep(long long now)
     bool    vfo = (wMain[mAt].role == W_VFO);
     if(!mHold)
     {
-        if(nz <= thr - 1) { mHold = true; mQ = now; applyAf(); }
-        else if((now - mT) >= W_SLOT) mainHome(now);
+        if(nz <= thr - 1) { mHold = true; mQ = now; dwCand = false; applyAf(); }
+        else if((now - mT) >= W_SLOT)
+        {
+            /* a level without a carrier to open the squelch (a spur): kept,
+             * the probe wants more than that the next time */
+            if(dwCand && (mAt < 2)) dwFalse[mAt] = dwR;
+            dwCand = false;
+            if(vfo) { lkHz = wMain[mAt].hz; lkSeq++; }
+            mainHome(now);
+        }
         return;
     }
     if(nz < thr + 2) mQ = now;
@@ -762,6 +888,7 @@ static void othStep(long long now)
     if(!oHold)
     {
         if(nz <= thr - 1) { oHold = true; oQ = now; applyAf(); return; }
+        if(vfo && ((now - oT) >= W_SLOT)) { lkHz = wOth[oAt].hz; lkSeq++; }
         /* turns only while no VFO is heard (on X, or held by the main chip),
          * nor was a moment ago */
         if((wOthN > 1) && ((now - oT) >= W_SLOT) && !wVoice(now) && ((now - mQ) >= W_HOLD))
@@ -781,6 +908,347 @@ static void othStep(long long now)
         oT    = now - W_SLOT;               /* the next one at once */
         applyAf();
     }
+}
+
+/* ------------------------------------------------------------------------
+ * Scan of the memory channels, in the rtx thread (user, 20/12/2026: "as the
+ * F4HWN firmware of the UV-K5", app/chFrScanner.c, its fast scan). A channel
+ * is not listened to until its squelch says something (60 ms at least): it
+ * is PROBED -- the frequency alone, the receiver off and on, 3 ms, the RSSI
+ * -- and only one whose level stands SC_MARGIN above the noise floor learnt
+ * on the way is kept for those 60 ms. A carrier confirmed is handed to the
+ * UI (radio_rm08ScanTake), which puts the scanning VFO on that channel; the
+ * scan stops there until the UI starts it again.
+ *
+ * Each chip probes the channels of its band, a few at a time (SC_BURST: the
+ * rtx thread also feeds the decoders, every 30 ms), and only when what it
+ * receives is quiet:
+ *   - the main chip leaves the VFO in use (X) after W_SLOT there with no
+ *     carrier, and takes turns with the looks of the watch;
+ *   - the other chip leaves its member (APRS, a VFO) the same way; with no
+ *     member it is switched on for the scan alone and probes at every call.
+ * Nothing is probed while a VFO is heard, after a transmission, nor on the
+ * main chip in AM or with a decoder kept on the VFO in use.
+ * --------------------------------------------------------------------- */
+/* (out of the fast part of the flash: the probes wait on the chip anyway) */
+#define SC_COLD __attribute__((section(".coldtext"), noinline))
+#define SC_MAX     200
+#define SC_BURST   5
+#define SC_MARGIN  16           /* RSSI steps of 0.5 dB: 8 dB over the floor */
+#define SC_WAIT_MS 3
+#define SC_NOFLOOR 0xFFFFu
+
+static freq_t           scHz[SC_MAX];
+/* a channel kept for its squelch that had no carrier (a spur, a weak
+ * signal under the squelch): its level then. It is not kept again until it
+ * rises SC_OVER above that -- else it took 60 ms at every pass and the
+ * screen stayed on it (user, 20/12/2026: "the scan stops at the end of the
+ * list"). 0: never. */
+#define SC_OVER    8            /* 4 dB */
+static uint16_t         scFalse[SC_MAX];
+static uint16_t         scCandR = 0;        /* level of the channel being confirmed */
+static volatile uint8_t scN     = 0;
+static volatile bool    scRun   = false;
+static volatile bool    scNew   = false;
+static volatile uint8_t scStart = 0;
+static volatile int16_t scHitI  = -1;       /* for the UI, taken once        */
+static volatile uint8_t scShow  = 0;        /* the last channel probed       */
+static uint8_t          scCur[2] = { 0, 0 };            /* next one, per chip */
+static uint16_t         scFloor[2] = { SC_NOFLOOR, SC_NOFLOOR };
+static int16_t          scCand   = -1;      /* being confirmed               */
+static uint8_t          scCandChip = 0;
+static long long        scCandT  = 0;
+static uint32_t         scCandEp = 0;
+static bool             scOthMine = false;  /* the other chip is on for the scan alone */
+static long long        scQ = -100000;      /* X busy, last time             */
+static long long        scMainT = 0, scOthT = 0;        /* mT / oT left by a burst */
+
+/* UI thread: the list (filled in place), started from a channel, stopped */
+SC_COLD freq_t *radio_rm08ScanBuf(void)
+{
+    memset(scFalse, 0, sizeof(scFalse));    /* a new list */
+    return scHz;
+}
+
+SC_COLD void radio_rm08ScanGo(uint8_t n, uint8_t at)
+{
+    scRun   = false;
+    scN     = (n > SC_MAX) ? SC_MAX : n;
+    scStart = (scN != 0) ? (uint8_t) (at % scN) : 0;
+    scHitI  = -1;
+    scShow  = scStart;
+    scNew   = true;
+    scRun   = (scN != 0);
+}
+
+SC_COLD void radio_rm08ScanStop(void)
+{
+    scRun = false;
+}
+
+/* a channel with a carrier (its place in the list), -1 when none */
+SC_COLD int16_t radio_rm08ScanTake(void)
+{
+    int16_t h = scHitI;
+    if(h >= 0) scHitI = -1;
+    return h;
+}
+
+SC_COLD uint8_t radio_rm08ScanAt(void)
+{
+    return scShow;
+}
+
+SC_COLD static uint16_t scRssi(uint8_t chip, freq_t hz)
+{
+    uint32_t f = calFreq(hz) / 10;
+    bkWrite(chip, 0x39, (uint16_t) (f >> 16));
+    bkWrite(chip, 0x38, (uint16_t) f);
+    bkWrite(chip, 0x30, 0x0000);
+    bkWrite(chip, 0x30, 0xBFF1);
+    delayMs(SC_WAIT_MS);
+    (void) bkRead(chip, 0x67);              /* may still be the last channel */
+    return (uint16_t) (bkRead(chip, 0x67) & 0x01FF);
+}
+
+/* the channel stands out of the noise; the floor follows the others */
+SC_COLD static bool scProbe(uint8_t chip, freq_t hz, uint8_t i)
+{
+    uint16_t *fl = &scFloor[chip];
+    if(*fl == SC_NOFLOOR)
+    {
+        /* no floor yet: two frequencies beside the channel, the lower one
+         * (a list with one channel in the band has nothing else to compare
+         * with) */
+        uint16_t a = scRssi(chip, hz + 62500u), b = scRssi(chip, hz - 62500u);
+        *fl = (a < b) ? a : b;
+    }
+    uint16_t r = scRssi(chip, hz);
+    if((r >= (uint16_t) (*fl + SC_MARGIN)) &&
+       ((scFalse[i] == 0) || (r >= (uint16_t) (scFalse[i] + SC_OVER))))
+    {
+        scCandR = r;
+        return true;
+    }
+    /* (a channel known for its spur is left out of the floor) */
+    if(r >= (uint16_t) (*fl + SC_MARGIN)) return false;
+    if(r < *fl) *fl = r;
+    else        *fl = (uint16_t) ((7u * *fl + r + 4u) >> 3);
+    return false;
+}
+
+/* the watch under a decoder: see above mainStep. -1: nothing to look at,
+ * else the member whose level stands out (the chip is on it) */
+/* X is at its floor: nothing is coming in on the decoder, the chip may
+ * leave it for a few ms (the probes of the watch and those of the scan) */
+SC_COLD static bool dwXQuiet(long long now)
+{
+    uint16_t x = (uint16_t) (bkRead(cur, 0x67) & 0x01FF);
+    if(dwXFloor == DW_NOFL) { dwXFloor = x; dwXLow = now; }
+    if(x >= (uint16_t) (dwXFloor + DW_XOVER))
+    {
+        /* above for 3 s: no frame lasts that long without the squelch
+         * (handled before), the floor was learnt too low */
+        if((now - dwXLow) > 3000) { dwXFloor = x; dwXLow = now; }
+        return false;
+    }
+    dwXLow   = now;
+    dwXFloor = (x < dwXFloor) ? (uint16_t) ((3u * dwXFloor + x + 2u) >> 2)
+                              : (uint16_t) ((7u * dwXFloor + x + 4u) >> 3);
+    return true;
+}
+
+SC_COLD static int8_t dwProbe(long long now)
+{
+    if(!dwXQuiet(now)) { dwT = now; return -1; }
+    if(((now - dwT) < DW_GAP) || ((now - mT) < W_SETTLE)) return -1;
+    dwT = now;
+
+    uint8_t k = (uint8_t) (mNext % wMainN);
+    mNext = (uint8_t) ((k + 1u) % wMainN);
+    if(k >= 2) return -1;
+    freq_t hz = wMain[k].hz;
+    bkWrite(cur, 0x47, 0x6042);
+    if(dwFloor[k] == DW_NOFL)
+    {
+        uint16_t a = scRssi(cur, hz + 62500u), b = scRssi(cur, hz - 62500u);
+        dwFloor[k] = (a < b) ? a : b;
+    }
+    uint16_t r = scRssi(cur, hz);
+    bool over = (r >= (uint16_t) (dwFloor[k] + SC_MARGIN));
+    if(over && ((dwFalse[k] == 0) || (r >= (uint16_t) (dwFalse[k] + SC_OVER))))
+    {
+        dwR    = r;
+        dwCand = true;
+        return (int8_t) k;
+    }
+    if(!over)
+        dwFloor[k] = (r < dwFloor[k]) ? r : (uint16_t) ((7u * dwFloor[k] + r + 4u) >> 3);
+    mainTune(config->rxFrequency);
+    mT = now;
+    applyAf();
+    return -1;
+}
+
+/* a channel this chip can probe now */
+SC_COLD static bool scMine(uint8_t chip, freq_t hz)
+{
+    if(!wOk(hz) || (chipFor(hz) != chip)) return false;
+    if(chip == cur)
+    {
+        if(pathFor(hz) != pathOn) return false;
+        if(hz == config->rxFrequency) return false;     /* X: its own squelch */
+        for(uint8_t k = 0; k < wMainN; k++) if(wMain[k].hz == hz) return false;
+    }
+    else
+        for(uint8_t k = 0; k < wOthN; k++) if(wOth[k].hz == hz) return false;
+    return true;
+}
+
+/* the chip back where the watch left it */
+SC_COLD static void scBack(uint8_t chip, long long now)
+{
+    if(chip == cur)
+    {
+        mainTune(config->rxFrequency);
+        mT      = now;
+        scMainT = now;
+        scAway  = false;
+    }
+    else if((wOthN > 0) && (oAt >= 0))
+    {
+        othTune(&wOth[oAt]);
+        oT     = now;
+        scOthT = now;
+    }
+    else secHz = 0;                 /* on for the scan alone: on no member */
+    applyAf();
+}
+
+/* a burst on one chip; true when a channel is kept for its squelch */
+SC_COLD static bool scBurst(uint8_t chip, long long now)
+{
+    uint8_t n = scN, done = 0, was = scShow, last = scShow;
+    bool    cand = false;
+    if(chip == cur) bkWrite(chip, 0x47, 0x6042);
+    for(uint8_t tries = 0; (tries < n) && (done < SC_BURST) && !cand; tries++)
+    {
+        uint8_t i = scCur[chip];
+        if(i >= n) i = 0;
+        scCur[chip] = (uint8_t) ((i + 1u) % n);
+        freq_t hz = scHz[i];
+        if(!scMine(chip, hz)) continue;
+        done++;
+        last = i;
+        if(scProbe(chip, hz, i))
+        {
+            cand       = true;
+            scCand     = (int16_t) i;
+            scCandChip = chip;
+            scCandT    = now;
+            scCandEp   = wEpoch;
+            if(chip == cur) scAway = true;
+        }
+    }
+    /* for the screen: the channel kept, else the last one probed -- or the
+     * following one when a burst covers the whole of a short list and ends
+     * on the same channel every time */
+    if(done != 0)
+        scShow = (cand || (last != was)) ? last : (uint8_t) ((was + 1u) % n);
+    if(!cand && (done != 0)) scBack(chip, now);
+    else if(!cand && (chip == cur)) applyAf();
+    return cand;
+}
+
+/* bit 0: the main chip is the scan's for now, bit 1: the other chip */
+SC_COLD static uint8_t scanStep(long long now)
+{
+    uint8_t other = otherChip();
+    if(!secOn) scOthMine = false;
+    if(!scRun || (scN == 0))
+    {
+        if(scCand >= 0) { scCand = -1; scBack(scCandChip, now); }
+        if(scOthMine)
+        {
+            if(wOthN == 0) othOff();
+            scOthMine = false;
+        }
+        return 0;
+    }
+    if(scNew)
+    {
+        scNew = false;
+        if(scCand >= 0) { scCand = -1; scBack(scCandChip, now); }
+        scCur[0] = scCur[1] = scStart;
+        scFloor[0] = scFloor[1] = SC_NOFLOOR;
+    }
+
+    /* a channel kept: its squelch after W_SETTLE */
+    if(scCand >= 0)
+    {
+        bool stale = (scCandEp != wEpoch) || (scCandT < txEnd);
+        if(!stale && ((now - scCandT) < W_SETTLE))
+            return (scCandChip == cur) ? 1 : 2;
+        bool hit = !stale && (noiseOf(scCandChip) <= wThr() - 1);
+        int16_t i = scCand;
+        scCand = -1;
+        scBack(scCandChip, now);
+        if(hit)
+        {
+            scHitI = i;
+            scRun  = false;
+            scHitT = now;
+        }
+        else if(!stale && (i < SC_MAX)) scFalse[i] = scCandR;
+        return 0;
+    }
+
+    if(((now - txEnd) < W_AFTERTX) || wVoice(now)) return 0;
+    /* the main chip: X in plain FM, there for W_SLOT and quiet, and a look
+     * of the watch since the last burst when there is one to do */
+    bool has = false;
+    for(uint8_t k = 0; (k < scN) && !has; k++) has = scMine(cur, scHz[k]);
+    /* ... or under a decoder kept on a VFO (user, 20/12/2026): the decoder
+     * comes first, a burst of probes (17 ms) only while nothing comes in on
+     * its frequency (dwXQuiet: a beacon starts with 160 ms of carrier) */
+    bool vdec = (opMode == OPMODE_DECODER) && (config->decVfo != 0);
+    if(has && ((opMode == OPMODE_FM) || vdec) && !amRx() && (mAt < 0) &&
+       ((now - mT) >= W_SLOT) && ((wMainN == 0) || (mT != scMainT)) &&
+       (!vdec || dwXQuiet(now)))
+    {
+        if(noiseOf(cur) <= wThr() - 1) scQ = now;
+        else if((now - scQ) >= W_HOLD)
+        {
+            if(scBurst(cur, now)) return 1;
+            if(mT == now) return 0;         /* it probed: enough for this call */
+        }
+    }
+
+    /* the other chip: its member quiet for W_SLOT (and a turn since the last
+     * burst when it has two), or on for the scan alone */
+    has = false;
+    for(uint8_t k = 0; (k < scN) && !has; k++) has = scMine(other, scHz[k]);
+    if(!has || !chipOk[other]) return 0;
+    if(wOthN == 0)
+    {
+        if(!secOn)
+        {
+            freq_t hz = 0;
+            for(uint8_t k = 0; (k < scN) && (hz == 0); k++)
+                if(scMine(other, scHz[k])) hz = scHz[k];
+            wMem_t m = { hz, W_VFO, 0, 0 };
+            othSetup(&m);
+            secHz     = 0;
+            scOthMine = true;
+        }
+        if(scBurst(other, now)) return 2;
+    }
+    else if((oAt >= 0) && !oHold && ((now - oT) >= W_SLOT) &&
+            ((wOthN < 2) || (oT != scOthT)))
+    {
+        if(scBurst(other, now)) return 2;
+    }
+    return 0;
 }
 
 /* ------------------------------------------------------------------------
@@ -1094,22 +1562,22 @@ static void amFixStep(void)
 
 static bool decoderRawDiscri(void)
 {
-    return (opMode == OPMODE_DECODER) &&
+    return (rxMode() == OPMODE_DECODER) &&
            ((config->decoder == DEC_ISM) || (config->decoder == DEC_SONDE) ||
             (config->decoder == DEC_MARINE) || (config->decoder == DEC_POCSAG));
 }
 
 static bool amRx(void)
 {
-    return ((opMode == OPMODE_FM) && (config->fmAm != 0)) ||
-           ((opMode == OPMODE_DECODER) && (config->decoder == DEC_ACARS));
+    return ((rxMode() == OPMODE_FM) && (config->fmAm != 0)) ||
+           ((rxMode() == OPMODE_DECODER) && (config->decoder == DEC_ACARS));
 }
 
 static bool ismRx(void);
 
 static bool pocsagRx(void)
 {
-    return (opMode == OPMODE_DECODER) && (config->decoder == DEC_POCSAG);
+    return (rxMode() == OPMODE_DECODER) && (config->decoder == DEC_POCSAG);
 }
 
 static uint16_t afSelect(void)
@@ -1125,7 +1593,7 @@ static uint16_t afSelect(void)
      * the widest filter (bench, 2026-12-06) */
     if(pocsagRx()) return 0x6142;
     if(decoderRawDiscri()) return 0x6942;
-    if((opMode == OPMODE_DECODER) && (config->decoder == DEC_ACARS)) return 0x6742;
+    if((rxMode() == OPMODE_DECODER) && (config->decoder == DEC_ACARS)) return 0x6742;
     return 0x6142;
 }
 
@@ -1165,23 +1633,30 @@ static uint16_t afSelect(void)
  */
 static bool ismRx(void)
 {
-    return (opMode == OPMODE_DECODER) && (config->decoder == DEC_ISM);
+    return (rxMode() == OPMODE_DECODER) && (config->decoder == DEC_ISM);
 }
 
 /* on a change of settings only: the slow half of the flash */
 __attribute__((section(".coldtext.bw"), noinline))
 static void setBandwidth()
 {
-    bool narrow = (opMode == OPMODE_FM) && (config->bandwidth == BW_12_5);
+    bool narrow = (rxMode() == OPMODE_FM) && (config->bandwidth == BW_12_5);
     bool am = amRx();
     /* Raw discriminator (sondes, ISM, Marine, POCSAG): the values proven on
      * the BK4829 of the UV-K1 (Sarsat UV-K1 RP2040, f4hwn-v6 sonde.c and
      * BK4819_EnterBypass): AF 9 (the only tap past the speech filter), wide
      * IF 0x7E2C, 0x3D = 0x2AAB, AFC off. */
     bool raw = decoderRawDiscri();
+    bool sar = (rxMode() == OPMODE_DECODER) && (config->decoder == DEC_SARSAT);
     if(am)       writeReg(0x43, narrow ? AM_IF_NARROW : AM_IF_WIDE);
     else if(ismRx()) writeReg(0x43, 0x7E28);    /* widest RF filters, as temp433 */
     else if(pocsagRx()) writeReg(0x43, 0x3028); /* FM filter, as HTMod */
+    /* SARSAT: as the UV-K1 firmware that decodes better on weak beacons
+     * (user, 20/12/2026; f4hwn-v6 sarsat.c: BK4819_SetFilterBandwidth(WIDE,
+     * true) = 0x3628). Bits 11:9 are the RF filter the chip takes on a WEAK
+     * signal: 000 with 0x3028, its narrowest, exactly when the beacon is
+     * weak; 011 here, the same as on a strong one */
+    else if(sar) writeReg(0x43, 0x3628);
     else if(raw) writeReg(0x43, 0x7E2C);
     else         writeReg(0x43, narrow ? 0x4048 : 0x3028);
     writeReg(0x3D, (raw || am) ? AM_REG3D : fmReg3D);
@@ -1200,13 +1675,16 @@ static void setBandwidth()
          * start-up table of this radio: it chops an AM audio whose level
          * follows the signal). */
         writeReg(0x2F, am ? AM_REG2F : FM_REG2F);
-        writeReg(0x54, am ? AM_REG54 : FM_REG54);
-        writeReg(0x55, am ? AM_REG55 : FM_REG55);
+        /* SARSAT: the two coefficients of the UV-K1 firmware on its SARSAT
+         * screen (its "FLAT" profile, 0x9009 / 0x3200), not the start-up
+         * table of this radio */
+        writeReg(0x54, am ? AM_REG54 : (sar ? 0x9009 : FM_REG54));
+        writeReg(0x55, am ? AM_REG55 : (sar ? 0x3200 : FM_REG55));
         writeReg(0x28, am ? (uint16_t) (fmReg28 & ~(1u << 8)) : fmReg28);
     }
     /* AFC off (bit 4) in AM and in every decoder mode: the decoders want
      * the signal where it is, not pulled by the chip (user, 2026-12-05) */
-    bool dec = (opMode == OPMODE_DECODER);
+    bool dec = (rxMode() == OPMODE_DECODER);
     writeReg(0x73, (am || dec) ? (uint16_t) (fmReg73 | (1u << 4)) : fmReg73);
 
     /* RX audio filters, register 0x2B (bit 10: 300 Hz high-pass off, bit 9:
@@ -1217,12 +1695,12 @@ static void setBandwidth()
      * filter. (A first try without the low-pass decoded worse, but the
      * decoder then ran from the slow part of the flash, 2026-12-05.) */
     uint16_t r2b = 0x0000;
-    if(opMode == OPMODE_DECODER)
+    if(rxMode() == OPMODE_DECODER)
         r2b = ((config->decoder == DEC_ISM) || (config->decoder == DEC_SONDE) ||
                (config->decoder == DEC_MARINE) || (config->decoder == DEC_SARSAT) ||
                (config->decoder == DEC_POCSAG)) ? 0x0700 :
               (config->decoder == DEC_ACARS) ? 0x0300 : 0x0500;
-    else if((opMode == OPMODE_FM) && (config->fmDiscri != 0))
+    else if((rxMode() == OPMODE_FM) && (config->fmDiscri != 0))
         r2b = 0x0500;
     else if(am)
         r2b = 0x0500;               /* f4hwn "STOCK" AM profile (was 0x0100) */
@@ -1264,7 +1742,7 @@ static void setBandwidth()
      * the low side from 4 (at 3: 137..2277). FM listening at 5: 8 dB more
      * on the speaker than the 2 used up to now (user: as much gain as the
      * input takes). AM and the decoders keep their own levels. */
-    uint16_t g = (opMode == OPMODE_DECODER) ? (config->sarsatGain & 0x0F)
+    uint16_t g = (rxMode() == OPMODE_DECODER) ? (config->sarsatGain & 0x0F)
                                             : (am ? 0x02 : FM_AF_DAC);
     if(am)
     {
@@ -1279,7 +1757,7 @@ static void setBandwidth()
         writeReg(0x48, (uint16_t) (0xB000u | ((31u + (g & 0x0Fu)) << 4) | 1u));
     }
     else
-        writeReg(0x48, ((opMode == OPMODE_DECODER) ? DEC_AF_BASE : 0xB3B0) | g);
+        writeReg(0x48, ((rxMode() == OPMODE_DECODER) ? DEC_AF_BASE : 0xB3B0) | g);
 }
 
 void radio_setOpmode(const enum opmode mode)
@@ -1369,6 +1847,7 @@ void radio_rm08SatFine(bool on)
 
 static void startRx(freq_t freq)
 {
+    lookFm = false;
     rxOnHz = freq;
     rxCfgSnap(rxOnCfg);
     selectRx(freq);
@@ -1721,6 +2200,55 @@ static void sstvIrq(void)
         if((int16_t) (uint16_t) (end - (uint16_t) TIM5->CNT) > 0) return;
     }
     TIM5->CCR1 = (uint16_t) (TIM5->CNT + 4u);   /* more to catch up: again */
+}
+
+/*
+ * A tone on the speaker, in reception: the MCU has no path to the speaker,
+ * only the audio outputs of the chips reach it. Tone1 of the main chip sent
+ * to its audio output (REG_47 type 3, the beep of the UV-K5 firmwares:
+ * BK4819_PlayTone), the receiver of that chip off for the time of the tone.
+ * Asked by the UI thread, done here in the rtx thread (beepStep), between
+ * two steps of the watch, which waits.
+ */
+#define BEEP_GAIN 40u
+static volatile uint16_t beepReq = 0;       /* Hz, 0: none */
+static uint16_t          beepHz  = 0;       /* on the chip */
+
+void radio_rm08Beep(uint16_t hz)
+{
+    beepReq = hz;
+}
+
+TX_COLD static bool beepStep(long long now)
+{
+    uint16_t rq = beepReq;
+    if(rq == beepHz) return (beepHz != 0);
+    if(rq != 0)
+    {
+        if(beepHz == 0)
+        {
+            mainHome(now);
+            if(secOn) bkWrite(otherChip(), 0x47, 0x6042);
+            writeReg(0x47, 0x6342);
+            writeReg(0x70, (uint16_t) (0x8000u | (BEEP_GAIN << 8)));
+            writeReg(0x30, 0x0000);
+            writeReg(0x30, 0x0302);         /* AF DAC, DISC mode, TX DSP */
+            gpio_setPin(AUDIO_AMP_PWR);
+        }
+        writeReg(0x71, toneWord(rq));
+    }
+    else
+    {
+        writeReg(0x70, 0x0000);
+        writeReg(0x71, 0x0000);
+        writeReg(0x30, 0x0000);
+        writeReg(0x30, 0xBFF1);
+        if(!afOpen) gpio_clearPin(AUDIO_AMP_PWR);
+        mT = now;
+        applyAf();
+    }
+    beepHz = rq;
+    return (rq != 0);
 }
 
 void TIM5_IRQHandler(void) __asm__("_Z15TIM5_IRQHandlerv");
@@ -2377,8 +2905,15 @@ rssi_t radio_getRssi()
         if(wWantSeq != wSeq) wReset(config->rxFrequency);
         if(!hfHold)
         {
-            mainStep(now);
-            othStep(now);
+            /* a tone on the speaker: the watch waits */
+            if(!beepStep(now))
+            {
+                /* the scan first: a chip on a channel it confirms is not
+                 * stepped by the watch meanwhile */
+                uint8_t own = scanStep(now);
+                if(!(own & 1)) mainStep(now);
+                if(!(own & 2)) othStep(now);
+            }
         }
     }
     /* the SI4732 heard (HF screen): the BK4829 are left alone, no step of
