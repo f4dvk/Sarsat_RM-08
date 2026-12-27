@@ -38,6 +38,8 @@ typedef struct
     bool            isTest;
     uint8_t         protocol;     /* ProtocolType                            */
     uint16_t        country;
+    int32_t         latE5, lonE5; /* position of the beacon, 1e-5 deg (hasPosition) */
+    uint32_t        utc;          /* UTC seconds of the last decode, 0 = clock not set */
 }
 sarsat_report_t;
 

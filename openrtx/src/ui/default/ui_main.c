@@ -1233,6 +1233,20 @@ static void dpLines(uint8_t kind, uint8_t at)
     }
 }
 
+/* The n-th SARSAT beacon of the history (1 = the latest), for the SARSAT
+ * screen browsed with left / right; *total = how many there are. NULL when
+ * there is none at that place. The entry stays valid until the next call. */
+__attribute__((section(".coldtext"), noinline))
+const declog_entry_t *ui_sarHist(uint8_t nth, uint8_t *total)
+{
+    uint8_t n = declog_histCount(), m = 0;
+    for(uint8_t k = 0; k < n; k++)
+        if(declog_histAt(k, &dpIt) && (dpIt.kind == DEC_SARSAT)) m++;
+    if(total != NULL) *total = m;
+    if((nth == 0) || (nth > m)) return NULL;
+    return dpFetch(DEC_SARSAT, (uint8_t) (nth - 1)) ? &dpIt.e : NULL;
+}
+
 bool ui_rm08DecPop(rm08Pop_t *o, uint8_t kind, const char *name, uint8_t *at, uint8_t *skip,
                     uint8_t left)
 {

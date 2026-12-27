@@ -7,6 +7,9 @@
  * behaviour validated there carries over.
  */
 #include "protocols/SARSAT/sarsat_engine.h"
+#ifdef SARSAT_PULSE_DECODER
+#include "protocols/SARSAT/sarsat_pulse.h"
+#endif
 #include <string.h>
 
 /* decoder_config.h of the RP2040 project */
@@ -192,15 +195,43 @@ enum sarsat_event sarsat_engine_process(sarsat_engine_t *e)
     if (e->lvl.rms > e->noise_rms)
         e->noise_rms += (e->lvl.rms - e->noise_rms) >> 3;
 
+    /* hiss / dead air: track the floor (~8 s time constant at 4 Hz). Also
+     * when the window is tried on its peaks ("calmer"): with a floor learnt
+     * too high (2898 for a hiss of 2280 after a gap in the audio, HA2
+     * 2026-12-26) every window of hiss was at 78 % and sliced, 31 ms of work
+     * each hop, and the floor, tracked only outside the attempts, stayed
+     * there for ever */
+    if (!quieted)
+        e->noise_rms += (e->lvl.rms - e->noise_rms) >> 5;
     if (!is_burst) {
-        /* hiss / dead air: track the floor (~8 s time constant at 4 Hz) */
-        if (!quieted)
-            e->noise_rms += (e->lvl.rms - e->noise_rms) >> 5;
+        e->defer = 0;
         return SARSAT_EV_NONE;
     }
 
     if (e->total < e->rearm_at)
         return SARSAT_EV_NONE;
+
+    /* Slicing a window takes longer than the capture buffers hold on the
+     * slower MCUs (HA2, this radio: half a buffer = 50 ms), and the samples that
+     * come in meanwhile are lost. A window is quiet enough to be tried once
+     * part of the burst is in it: the attempt then fell in the middle of the
+     * message and cut 50-100 ms out of it, never decoded (HA2 2026-12-26, a
+     * bench generator with a 300 ms carrier: 0 burst in 50 decoded, 5 in 5
+     * with this). So wait until the last hop sounds like hiss again: the
+     * burst is over, whole in the window, and the work is done while
+     * nothing is on the air. Not for ever: a level that stays down (or a
+     * receiver muted between bursts) is tried as before. */
+    if (!no_hiss && e->defer < SARSAT_ENGINE_DEFER_MAX) {
+        const int16_t *t = w + (n - e->hop);
+        uint64_t sq = 0;
+        for (int i = 0; i < e->hop; i++) sq += (uint64_t)((int64_t)t[i] * t[i]);
+        uint32_t tail = isqrt_u64(sq / (unsigned)e->hop);
+        if ((long)tail * 100 < (long)e->noise_rms * CFG_BURST_QUIET_PCT) {
+            e->defer++;
+            return SARSAT_EV_NONE;
+        }
+    }
+    e->defer = 0;
     e->n_bursts++;
 
     /* AGC: normalise the (quiet) beacon audio to CFG_AGC_TARGET RMS, applied
@@ -210,6 +241,10 @@ enum sarsat_event sarsat_engine_process(sarsat_engine_t *e)
 
     sarsat_result_t *rp = &e->scratch;
     int rc = sarsat_decode_window(w, n, e->rate, gnum, gden, rp);
+#ifdef SARSAT_PULSE_DECODER
+    /* third decoder, on the pulses of the phase steps (sarsat_pulse.c) */
+    rc = sarsat_pulse_second(rc, w, n, e->rate, rp);
+#endif
 
     if (rc == 0) {
         e->n_nosync++;

@@ -41,6 +41,10 @@ extern "C" {
 #endif
 
 /* Buffer the caller must provide: window + one hop of samples. */
+/* a burst still on the air is not sliced (see sarsat_engine_process): hops
+ * waited at most, about 800 ms */
+#define SARSAT_ENGINE_DEFER_MAX  (800 / SARSAT_ENGINE_HOP_MS)
+
 #define SARSAT_ENGINE_BUF_SAMPLES(rate) \
     (((rate) * (SARSAT_ENGINE_WINDOW_MS + SARSAT_ENGINE_HOP_MS)) / 1000)
 
@@ -125,6 +129,7 @@ typedef struct {
     uint32_t        result_seq; /* bumps on every DECODED / REPEAT          */
     bool            last_repeat;
     uint32_t n_windows, n_bursts, n_nosync, n_bchfail, n_decoded, n_repeat;
+    uint8_t  defer;         /* hops a quiet window waited for its burst to end */
 } sarsat_engine_t;
 
 /* `buf` must hold SARSAT_ENGINE_BUF_SAMPLES(rate) samples. rate 12000..48000. */

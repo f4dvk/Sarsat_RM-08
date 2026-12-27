@@ -267,6 +267,7 @@ typedef struct ui_state_t
     /* SARSAT screen */
     uint8_t   sarsat_view;        /* 0 = decoded text, 1 = audio level   */
     uint8_t   sarsat_scroll;      /* first visible decoded line          */
+    uint8_t   sarsat_hist;        /* 0 live, n: n-th beacon of the history (left / right) */
     uint8_t   sarsat_prev_mode;   /* opmode to restore on exit           */
     uint32_t  sarsat_seq;         /* last decode sequence seen           */
     long long sarsat_flash_until; /* header flash deadline (getTick ms)  */

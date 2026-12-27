@@ -844,6 +844,7 @@ rd55_def += openrtx_def + air32f103_def
 ##
 
 rm08_src = ['platform/targets/RM-08/platform.c',
+             'openrtx/src/protocols/SARSAT/sarsat_pulse.c',
              'platform/drivers/display/ST7789V_RM08.c',
              'platform/drivers/keyboard/keyboard_RM08.c',
              'platform/drivers/NVM/nvmem_RM08.c',
@@ -880,7 +881,8 @@ rm08_src = ['platform/targets/RM-08/platform.c',
              'lib/ft8_lib/ft8/message.c',
              'lib/ft8_lib/ft8/text.c']
 rm08_inc = ['platform/targets/RM-08', 'lib/ft8_lib']
-rm08_def = {'PLATFORM_RD55': '', 'PLATFORM_RM08': '', 'timegm': 'mktime'}
+rm08_def = {'PLATFORM_RD55': '', 'PLATFORM_RM08': '', 'timegm': 'mktime',
+            'SARSAT_PULSE_DECODER': ''}   # third SARSAT decoder (sarsat_pulse.c)
 if get_option('rm08_factory_return')
   rm08_def += {'RM08_FACTORY_RETURN': ''}
 endif

@@ -20,6 +20,8 @@
 #include "ui/ui_strings.h"
 #include "rtx/rtx.h"
 #include "rtx/sarsat_rx.h"
+#include "protocols/DECODERS/declog.h"
+#include "protocols/DECODERS/aprs_parse.h"
 #include "core/utils.h"
 #ifdef PLATFORM_RM08
 #include "drivers/display/display_RM08.h"
@@ -272,6 +274,7 @@ void _ui_drawSarsat(ui_state_t *ui_state)
     {
         ui_state->sarsat_seq = rep.seq;
         ui_state->sarsat_scroll = 0;
+        ui_state->sarsat_hist   = 0;        /* a beacon comes in: it is shown */
         ui_state->sarsat_flash_until = now + SARSAT_FLASH_MS;
         if(!rep.repeat)
             ui_state->sarsat_view = 0;
@@ -291,12 +294,44 @@ void _ui_drawSarsat(ui_state_t *ui_state)
         memcpy(sr.dig, ui_state->v6_digits, sizeof(sr.dig));
         sr.gain  = last_state.settings.sarsat_gain;
         /* the knob stops where the last line reaches the bottom of the
-         * panel (more lines than the small screen) */
-        int mx = (int) rep.nLines - RM08_SAR_ROWS;
-        if(mx < 0) mx = 0;
-        if(ui_state->sarsat_scroll > mx) ui_state->sarsat_scroll = (uint8_t) mx;
+         * panel: the driver tells how far (rm08_sarMaxScroll) */
+        if(ui_state->sarsat_scroll > rm08_sarMaxScroll)
+            ui_state->sarsat_scroll = rm08_sarMaxScroll;
+        sr.hist  = ui_state->sarsat_hist;
         sr.scroll = ui_state->sarsat_scroll;
         sr.rxHz  = last_state.channel.rx_frequency;
+        sr.rssi  = (int16_t) last_state.rssi;
+        {
+            /* time of reception and, with a position of the radio (GPS
+             * fix), bearing and distance of the beacon shown: the live one,
+             * worked out again as the radio moves, or the one of the
+             * history, as it was stored (user, 26/12/2026) */
+            extern const declog_entry_t *ui_sarHist(uint8_t nth, uint8_t *total);
+            const declog_entry_t *he = (sr.hist != 0) ? ui_sarHist(sr.hist, NULL) : NULL;
+            uint32_t u = (he != NULL) ? declog_entryUtc(he) : ((rep.nLines > 0) ? rep.utc : 0);
+            int32_t  hla, hlo;
+            sr.tod = 0xFFFFFFFFu;
+            if(u != 0)
+                sr.tod = (uint32_t) ((int32_t) u + (int32_t) last_state.settings.utc_timezone * 1800)
+                         % 86400u;
+            if(he != NULL)
+            {
+                sr.hasGeo = he->hasGeo;
+                sr.brg    = he->brg;
+                sr.dist_m = he->dist_m;
+            }
+            else if((rep.nLines > 0) && rep.hasPosition && declog_herePos(&hla, &hlo))
+            {
+                uint32_t dm;
+                uint16_t brg;
+                if(aprs_geo(hla, hlo, rep.latE5, rep.lonE5, &dm, &brg))
+                {
+                    sr.hasGeo = 1;
+                    sr.brg    = brg;
+                    sr.dist_m = dm;
+                }
+            }
+        }
         rm08_sarSet(&sr);
         rm08_fbMode = 3;
     }

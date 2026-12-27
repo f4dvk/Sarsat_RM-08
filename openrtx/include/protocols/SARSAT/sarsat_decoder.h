@@ -39,6 +39,11 @@ int sarsat_decode_window(const int16_t *samples, int n, int rate,
                          int32_t gain_num, int32_t gain_den,
                          sarsat_result_t *out);
 
+/* A frame already sliced: bits[0..len-1] (0 / 1), len 112 or 144, the 15
+ * preamble bits and the 9 sync bits first. BCH, T.001 fields and lines as
+ * sarsat_decode_window(). Returns 1 (valid) or -1 (BCH uncorrectable). */
+int sarsat_decode_bits(const uint8_t *bits, int len, sarsat_result_t *out);
+
 /* Build the human-readable lines for *out from out->info (called internally by
  * sarsat_decode_window; exposed for tests). */
 void sarsat_format_lines(sarsat_result_t *out);

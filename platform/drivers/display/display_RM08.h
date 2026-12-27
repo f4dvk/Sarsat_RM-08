@@ -109,15 +109,22 @@ typedef struct
     uint8_t  ndig;
     uint8_t  dig[6];
     uint8_t  gain;          /* "Gain dec", 0..15                          */
-    uint8_t  scroll;        /* first line of the decoded text (knob, up / down),
-                             * RM08_SAR_ROWS of them on the panel          */
+    uint8_t  hist;          /* 0 live, n: the n-th beacon of the history  */
+    uint8_t  scroll;        /* first line of the decoded text (knob, up / down) */
     uint32_t rxHz;
+    uint32_t tod;           /* reception of the beacon shown: second of the
+                             * day, local; 0xFFFFFFFF = clock not set      */
+    uint8_t  hasGeo;        /* bearing and distance below are set          */
+    int16_t  rssi;          /* dBm, live; from here: not in the signature  */
+    uint16_t brg;           /* from the radio to the beacon, degrees       */
+    uint32_t dist_m;
 }
 rm08Sar_t;
 
 #define RM08_SAR_ROWS 10       /* RM-08 landscape: lines of the SARSAT text */
 
 void rm08_sarSet(const rm08Sar_t *s);
+extern uint8_t rm08_sarMaxScroll;   /* set when a beacon is drawn */
 
 /* Power-on screen at the panel resolution: shown from rm08_splashSet()
  * until rm08_splashEnd() */

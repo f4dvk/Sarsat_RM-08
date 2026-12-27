@@ -2432,6 +2432,7 @@ void _ui_openMode(uint8_t kind, bool *sync_rtx)
     ui_state.dec_seq    = declog_seq();
     ui_state.sarsat_view        = 0;
     ui_state.sarsat_scroll      = 0;
+    ui_state.sarsat_hist        = 0;
     ui_state.sarsat_seq         = sarsat_getSeq();
     ui_state.sarsat_flash_until = 0;
     ui_state.menu_selected      = 0;
@@ -2881,6 +2882,27 @@ static void aprsVfoLock(bool *sync_rtx)
         state.chan_mem  = true;
     }
     else failAt = now;
+}
+#endif
+
+#ifdef PLATFORM_RM08
+/* SARSAT screen, left (older) / right (newer): out of the fast part */
+__attribute__((section(".coldtext"), noinline))
+static void sarHistKey(bool older)
+{
+    extern const declog_entry_t *ui_sarHist(uint8_t nth, uint8_t *total);
+    uint8_t first = (sarsat_getCount() > 0) ? 2 : 1;
+    ui_state.sarsat_scroll = 0;
+    if(older)
+    {
+        uint8_t n = (ui_state.sarsat_hist == 0) ? first : (uint8_t) (ui_state.sarsat_hist + 1);
+        if(ui_sarHist(n, NULL) != NULL) ui_state.sarsat_hist = n;
+    }
+    else if(ui_state.sarsat_hist > 0)
+    {
+        ui_state.sarsat_hist--;
+        if(ui_state.sarsat_hist < first) ui_state.sarsat_hist = 0;
+    }
 }
 #endif
 
@@ -3713,7 +3735,15 @@ void ui_updateFSM(bool *sync_rtx)
                 else if(msg.keys & KEY_5)
                 {
                     ui_state.sarsat_view ^= 1;
+                    ui_state.sarsat_hist  = 0;
                 }
+                #ifdef PLATFORM_RM08
+                /* left / right: the beacons received before, from the
+                 * history (user, 26/12/2026); the latest one is the live
+                 * report when a beacon came in since the mode was opened */
+                else if((msg.keys & (KEY_LEFT | KEY_RIGHT)) && (ui_state.sarsat_view == 0))
+                    sarHistKey((msg.keys & KEY_LEFT) != 0);
+                #endif
                 else if(msg.keys & KEY_UP || msg.keys & KNOB_LEFT)
                 {
                     if(ui_state.sarsat_view == 1)
@@ -3732,7 +3762,13 @@ void ui_updateFSM(bool *sync_rtx)
                         *sync_rtx = true;
                     }
                     else
+                    {
+                        #ifdef PLATFORM_RM08
+                        extern uint8_t rm08_sarMaxScroll;
+                        if(ui_state.sarsat_scroll < rm08_sarMaxScroll)
+                        #endif
                         ui_state.sarsat_scroll++;   // clamped when drawn
+                    }
                 }
                 break;
             // SARSAT refused off the UHF band: any key goes back

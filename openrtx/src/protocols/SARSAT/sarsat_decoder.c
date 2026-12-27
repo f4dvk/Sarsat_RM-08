@@ -219,6 +219,12 @@ static int frame_decode(const uint8_t *bits, int len, sarsat_result_t *out)
     return 1;
 }
 
+int sarsat_decode_bits(const uint8_t *bits, int len, sarsat_result_t *out)
+{
+    memset(out, 0, sizeof(*out));
+    return frame_decode(bits, len, out);
+}
+
 static int decode_slice(const int16_t *samples, int n, int rate,
                         int32_t gnum, int32_t gden, sarsat_result_t *out)
 {

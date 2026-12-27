@@ -150,6 +150,33 @@ Le retour se fait donc en deux temps :
 Pour revenir ensuite à ce firmware, il suffit de le flasher : il se remet seul
 en 224 Ko à son premier démarrage.
 
+### En un seul fichier
+
+Le fichier `rm08_retour_usine_unique.binX`, joint aux releases, fait les deux
+étapes d'un coup : c'est le firmware Radtel V0.15 avec, en plus, de quoi
+remettre la mémoire à 96 Ko à son premier démarrage. Il est fabriqué par
+`tools/rm08/rm08_usine_unique.py` à partir du `.binX` de Radtel, et se refait
+de même avec une autre version :
+
+```sh
+python3 tools/rm08/rm08_usine_unique.py RM08_V0.15_xxxxxx.binX rm08_retour_usine_unique.binX
+```
+
+Il ajoute 484 octets de code à la fin de l'image Radtel (source :
+`tools/rm08/usine_unique/stub.c`) et y fait pointer le vecteur de démarrage ;
+rien d'autre n'est modifié. À chaque démarrage, ce code regarde le mode
+mémoire : en 96 Ko il passe aussitôt la main au firmware Radtel ; en 224 Ko il
+remet d'abord les 96 Ko (même procédure, même règle pour la protection en
+lecture que l'image de retour usine) et redémarre. Le fichier s'envoie comme
+tout firmware, par EXIT + BAND. Au premier allumage, le poste peut s'éteindre
+après la remise à 96 Ko si la touche a été relâchée : le rallumer. LED rouge
+clignotante = l'écriture a échoué.
+
+État : logique vérifiée en émulation sur l'image V0.15 (96 Ko, 224 Ko avec et
+sans protection en lecture), **pas encore essayé sur un poste** ; en cas
+d'échec, la méthode en deux temps ci-dessus reste valable (l'image
+`rm08_retour_usine.binX` est jointe aux releases jusqu'à rm08-v2026.12.26).
+
 L'image de retour usine se compile avec l'option `rm08_factory_return` :
 
 ```sh
